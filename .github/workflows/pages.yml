@@ -55,7 +55,7 @@ jobs:
     needs: build
     steps:
       - name: Enable and configure GitHub Pages
-        uses: actions/configure-pages@v5
+        uses: actions/configure-pages@v6
         with:
           enablement: true
       - name: Deploy to GitHub Pages
