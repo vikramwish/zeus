@@ -323,13 +323,20 @@ fn verify_sandboxed(
     )
 }
 
-fn seatbelt_profile(
+/// macOS Seatbelt profile: deny-default, no network, no Mach/XPC lookups,
+/// read-only system directories plus the executable, launcher and explicit
+/// external files, and writes restricted to the candidate and `/dev/null`.
+pub fn seatbelt_profile(
     root: &Path,
     executable: &Path,
     launcher: &Path,
     external_files: &[PathBuf],
 ) -> Result<String, String> {
-    let mut profile = String::from("(version 1)(deny default)(allow process*)(allow sysctl-read)(allow mach-lookup)(allow file-read-metadata)");
+    // Deny Mach lookups by default so sandboxed verifiers cannot reach
+    // user-session Mach/XPC services (e.g. pasteboard, launchservicesd).
+    let mut profile = String::from(
+        "(version 1)(deny default)(allow process*)(allow sysctl-read)(allow file-read-metadata)",
+    );
     // System executables need root-directory reads at startup. Literal means only
     // that directory, not its descendants (in particular not users' homes).
     profile.push_str("(allow file-read-data (literal \"/\"))");
