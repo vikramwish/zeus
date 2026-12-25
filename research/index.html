@@ -506,7 +506,14 @@ src/c.rs</textarea>
 
         <div id="plate-tabs" class="plate-tabs" role="tablist" aria-label="Technical figure plates"></div>
 
-        <figure class="figure-frame" style="margin:0;">
+        <figure
+          id="plate-tabpanel"
+          class="figure-frame"
+          role="tabpanel"
+          tabindex="0"
+          aria-labelledby="plate-tab-0"
+          style="margin:0;"
+        >
           <img
             id="plate-image"
             src="../docs/figures/fig1-system.svg"

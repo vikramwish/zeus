@@ -975,6 +975,7 @@ function initTrialsExplorer(dataset) {
 
 function initPlatesGallery() {
   const tabsEl = document.getElementById('plate-tabs');
+  const panelEl = document.getElementById('plate-tabpanel');
   const imgEl = document.getElementById('plate-image');
   const titleEl = document.getElementById('plate-title');
   const captionEl = document.getElementById('plate-caption');
@@ -988,13 +989,18 @@ function initPlatesGallery() {
     captionEl.textContent = plate.caption;
     linkEl.href = plate.src;
     tabsEl.querySelectorAll('.tab-btn').forEach((btn) => {
-      btn.setAttribute('aria-selected', String(btn.dataset.plateId === plate.id));
+      const isActive = btn.dataset.plateId === plate.id;
+      btn.setAttribute('aria-selected', String(isActive));
+      btn.setAttribute('tabindex', isActive ? '0' : '-1');
+      if (isActive && panelEl) {
+        panelEl.setAttribute('aria-labelledby', btn.id);
+      }
     });
   }
 
   tabsEl.innerHTML = FIGURE_PLATES.map(
     (p, idx) =>
-      `<button type="button" role="tab" class="tab-btn" data-plate-id="${escapeHtml(p.id)}" aria-selected="${idx === 0 ? 'true' : 'false'}">${escapeHtml(p.label)}</button>`,
+      `<button type="button" role="tab" id="plate-tab-${idx}" class="tab-btn" data-plate-id="${escapeHtml(p.id)}" aria-controls="plate-tabpanel" aria-selected="${idx === 0 ? 'true' : 'false'}" tabindex="${idx === 0 ? '0' : '-1'}">${escapeHtml(p.label)}</button>`,
   ).join('');
 
   tabsEl.addEventListener('click', (e) => {
@@ -1016,6 +1022,16 @@ function initPlatesGallery() {
       const prev = buttons[(cur - 1 + buttons.length) % buttons.length];
       prev.focus();
       selectPlate(prev.dataset.plateId);
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      const first = buttons[0];
+      first.focus();
+      selectPlate(first.dataset.plateId);
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      const last = buttons[buttons.length - 1];
+      last.focus();
+      selectPlate(last.dataset.plateId);
     }
   });
 
