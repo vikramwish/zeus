@@ -269,7 +269,8 @@ def load_trials():
 TEST_GROUPS = [
     ("Model Protocol, Retries & Compaction", [
         "agent_protocol", "providers", "provider_config", "provider_cli",
-        "model_timeout", "model_budget", "model_retry", "model_truncation", "context_compaction",
+        "model_timeout", "model_budget", "model_retry", "model_truncation",
+        "model_scrubbing", "context_compaction", "src/model",
     ]),
     ("Sandboxes, Verifier & Interruption", [
         "process_safety", "verifier_integrity", "reconstruction_contract",

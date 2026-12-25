@@ -11,7 +11,6 @@ use std::{
         io::{AsRawFd, FromRawFd},
     },
     path::{Component, Path},
-    sync::Mutex,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -51,18 +50,13 @@ type Result<T> = std::result::Result<T, AuthError>;
 const MAX_JSON: u64 = 1024 * 1024;
 const REFRESH_LEASE_SECS: u64 = 25;
 const REFRESH_POLL_INTERVAL: Duration = Duration::from_millis(25);
-const JWKS_CACHE_TTL: Duration = Duration::from_secs(300);
-
-struct JwksCache {
-    fetched_at: Instant,
-    keys: Vec<Jwk>,
-}
+const JWKS_TTL_SECS: u64 = 3600;
+const MAX_JWKS_KEYS: usize = 256;
 
 /// Not Debug: even internal state must not accidentally print credentials.
 pub struct AuthStore {
     dir: File,
     agent: ureq::Agent,
-    jwks_cache: Mutex<Option<JwksCache>>,
     #[cfg(test)]
     test_base: Option<String>,
     #[cfg(test)]
@@ -256,7 +250,6 @@ impl AuthStore {
         let store = Self {
             dir,
             agent: build_agent(),
-            jwks_cache: Mutex::new(None),
             #[cfg(test)]
             test_base: None,
             #[cfg(test)]
@@ -343,34 +336,35 @@ impl AuthStore {
         &self.agent
     }
     fn jwks_key(&self, kid: &str) -> Result<Jwk> {
-        {
-            let cache = self.jwks_cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = cache.as_ref() {
-                if entry.fetched_at.elapsed() < JWKS_CACHE_TTL {
-                    let candidates: Vec<_> = entry.keys.iter().filter(|k| k.kid == kid).collect();
-                    if candidates.len() == 1 {
-                        return Ok(candidates[0].clone());
-                    }
-                    if candidates.len() > 1 {
-                        return Err(AuthError::InvalidToken);
-                    }
+        let fetch_time = now()?;
+        if let Some(cached) = self.load_jwks()? {
+            let fresh = fetch_time >= cached.fetched_at
+                && fetch_time.saturating_sub(cached.fetched_at) < JWKS_TTL_SECS;
+            if fresh {
+                let candidates: Vec<_> = cached.keys.iter().filter(|k| k.kid == kid).collect();
+                if candidates.len() == 1 {
+                    return Ok(candidates[0].clone());
+                }
+                if candidates.len() > 1 {
+                    return Err(AuthError::InvalidToken);
                 }
             }
         }
-        let keys: Jwks = response(self.agent.get(&self.endpoint(JWKS)).call())?;
-        let candidates: Vec<_> = keys.keys.iter().filter(|k| k.kid == kid).collect();
+        let fetched: Jwks = response(self.agent.get(&self.endpoint(JWKS)).call())?;
+        if fetched.keys.len() > MAX_JWKS_KEYS {
+            return Err(AuthError::InvalidResponse);
+        }
+        let candidates: Vec<_> = fetched.keys.iter().filter(|k| k.kid == kid).collect();
         let selected = if candidates.len() == 1 {
             Ok(candidates[0].clone())
         } else {
             Err(AuthError::InvalidToken)
         };
-        {
-            let mut cache = self.jwks_cache.lock().unwrap_or_else(|e| e.into_inner());
-            *cache = Some(JwksCache {
-                fetched_at: Instant::now(),
-                keys: keys.keys,
-            });
-        }
+        let cached = CachedJwks {
+            fetched_at: now()?,
+            keys: fetched.keys,
+        };
+        self.save_jwks(&cached)?;
         selected
     }
     fn load(&self) -> Result<Saved> {
@@ -384,25 +378,24 @@ impl AuthStore {
         }
         serde_json::from_slice(&bytes).map_err(|_| AuthError::Storage)
     }
-    fn save(&self, saved: &Saved) -> Result<()> {
+    fn save_atomic(&self, target: &str, tmp_prefix: &str, bytes: &[u8]) -> Result<()> {
         // Check existing target too; never silently replace a symlink/hardlink.
-        self.open("auth.json")?;
-        let bytes = serde_json::to_vec(saved).map_err(|_| AuthError::Storage)?;
+        self.open(target)?;
         if bytes.len() as u64 > MAX_JSON {
             return Err(AuthError::Storage);
         }
-        let name = cstr(&format!(".auth-{}.key", random()?))?;
+        let name = cstr(&format!("{tmp_prefix}{}.key", random()?))?;
         let mut file = from_fd(unsafe {
             libc::openat(
                 self.dir.as_raw_fd(),
                 name.as_ptr(),
                 libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o600,
+                0o600 as libc::c_uint,
             )
         })?;
         let outcome = (|| {
             safe_file(&file)?;
-            file.write_all(&bytes)
+            file.write_all(bytes)
                 .and_then(|_| file.sync_all())
                 .map_err(|_| AuthError::Storage)?;
             if unsafe {
@@ -410,7 +403,7 @@ impl AuthStore {
                     self.dir.as_raw_fd(),
                     name.as_ptr(),
                     self.dir.as_raw_fd(),
-                    cstr("auth.json")?.as_ptr(),
+                    cstr(target)?.as_ptr(),
                 )
             } != 0
             {
@@ -424,6 +417,31 @@ impl AuthStore {
             }
         }
         outcome
+    }
+    fn save(&self, saved: &Saved) -> Result<()> {
+        let bytes = serde_json::to_vec(saved).map_err(|_| AuthError::Storage)?;
+        self.save_atomic("auth.json", ".auth-", &bytes)
+    }
+    fn load_jwks(&self) -> Result<Option<CachedJwks>> {
+        let _lock = self.lock_shared()?;
+        let Some(file) = self.open("jwks.json")? else {
+            return Ok(None);
+        };
+        let mut bytes = Vec::new();
+        file.take(MAX_JSON + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| AuthError::Storage)?;
+        if bytes.len() as u64 > MAX_JSON {
+            return Ok(None);
+        }
+        Ok(serde_json::from_slice::<CachedJwks>(&bytes)
+            .ok()
+            .filter(|cached| cached.keys.len() <= MAX_JWKS_KEYS))
+    }
+    fn save_jwks(&self, cached: &CachedJwks) -> Result<()> {
+        let _lock = self.lock_exclusive()?;
+        let bytes = serde_json::to_vec(cached).map_err(|_| AuthError::Storage)?;
+        self.save_atomic("jwks.json", ".jwks-", &bytes)
     }
 }
 impl AuthStore {
@@ -524,7 +542,7 @@ struct Claims {
     nbf: Option<u64>,
     at_hash: Option<String>,
 }
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Jwk {
     kty: String,
     kid: String,
@@ -537,6 +555,11 @@ struct Jwk {
 }
 #[derive(Deserialize)]
 struct Jwks {
+    keys: Vec<Jwk>,
+}
+#[derive(Serialize, Deserialize)]
+struct CachedJwks {
+    fetched_at: u64,
     keys: Vec<Jwk>,
 }
 fn id_claims(
@@ -664,9 +687,11 @@ fn issued_client(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
-fn summary(saved: &Saved) -> AuthStatus {
+fn summary(saved: &Saved, time: u64) -> AuthStatus {
     let usable = saved.credentials.as_ref().is_some_and(|c| {
-        !c.refresh_pending && !c.refresh_failed && subscription(&c.scopes).is_ok()
+        !c.refresh_failed
+            && (!c.refresh_pending || !lease_expired(c.refresh_started_at, time))
+            && subscription(&c.scopes).is_ok()
     });
     AuthStatus {
         signed_in: usable,
@@ -685,7 +710,7 @@ fn summary(saved: &Saved) -> AuthStatus {
 }
 pub fn status(store: &AuthStore) -> Result<AuthStatus> {
     let _lock = store.lock_shared()?;
-    Ok(summary(&store.load()?))
+    Ok(summary(&store.load()?, now()?))
 }
 /// Local logout only. Remote revocation is not confirmed; host/registration survive.
 pub fn logout(store: &AuthStore) -> Result<()> {
@@ -920,7 +945,7 @@ where
     saved.credentials = Some(tokens);
     saved.generation = saved.generation.wrapping_add(1);
     store.save(&saved)?;
-    Ok(summary(&saved))
+    Ok(summary(&saved, now()?))
 }
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct SubscriptionModel {

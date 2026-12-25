@@ -364,9 +364,10 @@ impl PluginRuntime {
     pub fn schemas(&self) -> Vec<Value> {
         let mut schemas = Vec::new();
         for plugin in &self.plugins {
-            for mut schema in plugin.client.schemas() {
-                let name = schema["function"]["name"].as_str().unwrap_or("").to_owned();
-                if plugin.loaded.exposed.contains(&name) {
+            for schema in plugin.client.schemas() {
+                let name = schema["function"]["name"].as_str().unwrap_or("");
+                if plugin.loaded.exposed.iter().any(|n| n == name) {
+                    let mut schema = schema.clone();
                     schema["function"]["name"] =
                         json!(format!("plugin__{}__{name}", plugin.loaded.config.name));
                     schemas.push(schema);
