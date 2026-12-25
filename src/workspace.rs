@@ -25,6 +25,11 @@ pub struct Inventory {
     pub entries: Vec<Entry>,
     pub skipped: Vec<String>,
 }
+#[derive(Debug)]
+pub(crate) struct SkillCandidates {
+    pub names: Vec<String>,
+    pub skipped: Vec<String>,
+}
 #[derive(Debug, Serialize)]
 pub struct ReadResult {
     pub content: String,
@@ -976,40 +981,84 @@ impl Workspace {
     pub fn list(&self) -> Result<Inventory, String> {
         inspect(&self.root)
     }
-    pub(crate) fn inspect_subdir(&self, subdir: &str) -> Result<Inventory, String> {
-        let sub = self.root.join(subdir);
-        let meta = match std::fs::symlink_metadata(&sub) {
+    pub(crate) fn discover_skills(&self) -> Result<SkillCandidates, String> {
+        let mut names = Vec::new();
+        let mut skipped = Vec::new();
+        let sub = self.root.join("skills");
+        let meta = match fs::symlink_metadata(&sub) {
             Ok(meta) => meta,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Inventory {
-                    entries: vec![],
-                    skipped: vec![],
-                });
+                return Ok(SkillCandidates { names, skipped });
             }
             Err(e) => return Err(e.to_string()),
         };
-        let mut ctx = WalkCtx {
-            inv: Inventory {
-                entries: vec![],
-                skipped: vec![],
-            },
-            total: 0,
-            scratch: Vec::with_capacity(64 * 1024),
-            copy_root: None,
-        };
         if meta.file_type().is_symlink() {
-            ctx.inv.skipped.push(format!("{subdir} (symlink)"));
-        } else if excluded(subdir) {
-            ctx.inv.skipped.push(subdir.to_owned());
-        } else if meta.is_dir() {
-            walk_dir(&sub, subdir, 1, &mut ctx)?;
-        } else if meta.is_file() {
-            let mut created = true;
-            visit_regular_file(&sub, subdir, &meta, &mut created, &mut ctx)?;
-        } else {
-            ctx.inv.skipped.push(format!("{subdir} (not regular)"));
+            skipped.push("skills (symlink)".into());
+            return Ok(SkillCandidates { names, skipped });
         }
-        Ok(ctx.inv)
+        if !meta.is_dir() {
+            if !meta.is_file() {
+                skipped.push("skills (not regular)".into());
+            }
+            return Ok(SkillCandidates { names, skipped });
+        }
+
+        let mut entries = Vec::new();
+        for entry in fs::read_dir(&sub).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            entries.push((entry.file_name(), entry.file_type().ok()));
+            if entries.len() > 10_000 {
+                return Err("directory entry limit exceeded".into());
+            }
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (os_name, ft) in entries {
+            let name = os_name.to_str().ok_or("non-UTF8 filename")?;
+            let relative = format!("skills/{name}");
+            if excluded(name) {
+                skipped.push(relative);
+            } else if ft.is_some_and(|t| t.is_symlink()) {
+                skipped.push(format!("{relative} (symlink)"));
+            } else if !ft.is_some_and(|t| t.is_file()) {
+                let child = sub.join(name);
+                let is_dir = if ft.is_some_and(|t| t.is_dir()) {
+                    true
+                } else {
+                    let child_meta = fs::symlink_metadata(&child).map_err(|e| e.to_string())?;
+                    if child_meta.file_type().is_symlink() {
+                        skipped.push(format!("{relative} (symlink)"));
+                        false
+                    } else if child_meta.is_dir() {
+                        true
+                    } else if child_meta.is_file() {
+                        false
+                    } else {
+                        skipped.push(format!("{relative} (not regular)"));
+                        false
+                    }
+                };
+                if is_dir {
+                    match fs::symlink_metadata(child.join("SKILL.md")) {
+                        Ok(skill_meta) => {
+                            if skill_meta.file_type().is_symlink() {
+                                skipped.push(format!("{relative}/SKILL.md (symlink)"));
+                            } else if skill_meta.is_file() {
+                                names.push(name.to_owned());
+                            } else if !skill_meta.is_dir() {
+                                skipped.push(format!("{relative}/SKILL.md (not regular)"));
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                        Err(e) => return Err(e.to_string()),
+                    }
+                }
+            }
+            if skipped.len() > MAX_FILES {
+                return Err("too many skipped entries".into());
+            }
+        }
+        Ok(SkillCandidates { names, skipped })
     }
 }
 

@@ -17,25 +17,19 @@ fn valid_name(name: &str) -> bool {
 
 /// List validated skill metadata, not bodies; bounds fail rather than truncate.
 pub fn list_skills(workspace: &Workspace) -> Result<serde_json::Value, String> {
-    let inventory = workspace.inspect_subdir("skills")?;
+    let discovered = workspace.discover_skills()?;
     let mut skills = Vec::new();
-    let mut skipped = inventory.skipped;
-    for entry in inventory.entries {
-        if let Some(rest) = entry.path.strip_prefix("skills/") {
-            if let Some(name) = rest.strip_suffix("/SKILL.md") {
-                if !name.contains('/') {
-                    match read_skill(workspace, name) {
-                        Ok(mut skill) => {
-                            // Reuse read validation, but emit no body until explicitly requested.
-                            if let Some(object) = skill.as_object_mut() {
-                                object.remove("content");
-                            }
-                            skills.push(skill);
-                        }
-                        Err(error) => skipped.push(format!("{} ({error})", entry.path)),
-                    }
+    let mut skipped = discovered.skipped;
+    for name in discovered.names {
+        match read_skill(workspace, &name) {
+            Ok(mut skill) => {
+                // Reuse read validation, but emit no body until explicitly requested.
+                if let Some(object) = skill.as_object_mut() {
+                    object.remove("content");
                 }
+                skills.push(skill);
             }
+            Err(error) => skipped.push(format!("skills/{name}/SKILL.md ({error})")),
         }
     }
     skipped.sort();
