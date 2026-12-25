@@ -1104,6 +1104,37 @@ mod tests {
     }
 
     #[test]
+    fn excluded_matches_ascii_case_insensitively() {
+        for name in [
+            ".ENV",
+            ".Env.local",
+            "Credentials.json",
+            "Auth.json",
+            "ID_RSA",
+            "server.PEM",
+            "api.KEY",
+            ".AWS",
+            ".SSH",
+            ".DS_Store",
+            ".ds_store",
+            ".DS_STORE",
+            "TERRAFORM.TFSTATE.BACKUP",
+        ] {
+            assert!(excluded(name), "{name} should be excluded");
+        }
+        for name in [
+            "app.txt",
+            "README.md",
+            "env_config.rs",
+            "credentials_helper.rs",
+            "pem_parser.rs",
+            "key_store.rs",
+        ] {
+            assert!(!excluded(name), "{name} should not be excluded");
+        }
+    }
+
+    #[test]
     fn discover_skills_skips_mixed_case_excluded_dirs_and_files() {
         let tmp = tempfile::tempdir().unwrap();
         let source = tmp.path().join("source");
