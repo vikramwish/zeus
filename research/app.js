@@ -1025,7 +1025,33 @@ function hydrateHeroMetadata() {
   if (elTests) elTests.textContent = `${REPORT_META.tests} / ${REPORT_META.suites} suites`;
 }
 
+function initStickyOffset() {
+  const strip = document.querySelector('.section-strip');
+  if (!strip) return;
+
+  const root = document.documentElement;
+  const update = () => {
+    const isSticky = window.getComputedStyle(strip).position === 'sticky';
+    if (!isSticky) {
+      root.style.removeProperty('--section-strip-height');
+      return;
+    }
+    const height = Math.ceil(strip.getBoundingClientRect().height);
+    if (height > 0) {
+      root.style.setProperty('--section-strip-height', `${height}px`);
+    }
+  };
+
+  update();
+  if (typeof ResizeObserver === 'function') {
+    const observer = new ResizeObserver(update);
+    observer.observe(strip);
+  }
+  window.addEventListener('resize', update, { passive: true });
+}
+
 document.addEventListener('DOMContentLoaded', async () => {
+  initStickyOffset();
   hydrateHeroMetadata();
   initSchedulerLab();
   initScopeLab();

@@ -38,6 +38,8 @@
   --radius-sm: 4px;
   --radius-md: 6px;
   --measure: 1320px;
+  --section-strip-height: 56px;
+  --section-strip-gap: 16px;
 }
 
 *,
@@ -48,6 +50,7 @@
 
 html {
   scroll-behavior: smooth;
+  scroll-padding-top: calc(var(--section-strip-height) + var(--section-strip-gap));
   background: var(--night);
 }
 
@@ -80,6 +83,16 @@ svg {
 :focus-visible {
   outline: 2px solid var(--bolt);
   outline-offset: 2px;
+}
+
+a,
+button,
+input,
+select,
+textarea,
+summary,
+[tabindex] {
+  scroll-margin-top: calc(var(--section-strip-height) + var(--section-strip-gap));
 }
 
 .skip-link {
@@ -380,6 +393,7 @@ main {
 .lab-section {
   padding-block: 2rem 2.25rem;
   border-bottom: 1px solid var(--rule);
+  scroll-margin-top: calc(var(--section-strip-height) + var(--section-strip-gap));
 }
 
 .lab-section:last-child {
@@ -1094,6 +1108,16 @@ tbody tr[data-selected='true'] {
 
   .gantt-axis {
     margin-left: 68px;
+  }
+}
+
+@media (max-height: 500px) {
+  :root {
+    --section-strip-height: 0px;
+  }
+
+  .section-strip {
+    position: static;
   }
 }
 
