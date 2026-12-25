@@ -9,6 +9,7 @@ import http.server
 import socketserver
 import threading
 from pathlib import Path
+from axe_playwright_python.sync_playwright import Axe
 from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -34,6 +35,7 @@ def verify(screenshots_dir: Path | None) -> None:
     try:
         with sync_playwright() as p:
             browser = p.chromium.launch()
+            axe = Axe()
             for label, viewport in [("desktop-1440", {"width": 1440, "height": 900}), ("mobile-390", {"width": 390, "height": 844})]:
                 context = browser.new_context(viewport=viewport)
                 page = context.new_page()
@@ -76,6 +78,48 @@ def verify(screenshots_dir: Path | None) -> None:
                 assert page.locator("#sched-error").is_hidden(), f"{label}: preset failed to recover scheduler"
                 page.locator("[data-sched-preset='skewed']").click()
 
+                # Accessibility semantics & keyboard scrolling for Gantt regions and UCB log
+                for gantt_id, title_id, expected_name in [
+                    ("#fifo-gantt", "fifo-gantt-title", "Work-Conserving FIFO Queue (run_tasks)"),
+                    ("#barrier-gantt", "barrier-gantt-title", "Synchronous Wave Barrier (chunks(k))"),
+                ]:
+                    gantt = page.locator(gantt_id)
+                    assert gantt.get_attribute("tabindex") == "0", f"{label}: {gantt_id} missing tabindex='0'"
+                    assert gantt.get_attribute("role") == "region", f"{label}: {gantt_id} missing role='region'"
+                    assert gantt.get_attribute("aria-labelledby") == title_id, (
+                        f"{label}: {gantt_id} missing aria-labelledby='{title_id}'"
+                    )
+                    assert page.get_by_role("region", name=expected_name).count() == 1, (
+                        f"{label}: accessible region {expected_name!r} not found"
+                    )
+                    if label == "mobile-390":
+                        assert gantt.evaluate("el => el.scrollWidth > el.clientWidth"), (
+                            f"{label}: {gantt_id} expected horizontal overflow"
+                        )
+                        gantt.focus()
+                        page.keyboard.press("ArrowRight")
+                        page.wait_for_function(
+                            "selector => document.querySelector(selector).scrollLeft > 0",
+                            arg=gantt_id,
+                            timeout=2000,
+                        )
+                        scroll_left = gantt.evaluate("el => el.scrollLeft")
+                        assert scroll_left > 0, (
+                            f"{label}: {gantt_id} did not scroll right via keyboard (scrollLeft={scroll_left})"
+                        )
+                        gantt.evaluate("el => { el.scrollLeft = 0; }")
+
+                ucb_log = page.locator("#ucb-log")
+                assert ucb_log.get_attribute("tabindex") == "0", f"{label}: #ucb-log missing tabindex='0'"
+                assert ucb_log.get_attribute("role") == "log", f"{label}: #ucb-log missing role='log'"
+                assert ucb_log.get_attribute("aria-live") == "polite", f"{label}: #ucb-log missing aria-live='polite'"
+                assert ucb_log.get_attribute("aria-label") == "UCB1 reward audit trace", (
+                    f"{label}: #ucb-log missing aria-label"
+                )
+                assert page.get_by_role("log", name="UCB1 reward audit trace").count() == 1, (
+                    f"{label}: accessible log 'UCB1 reward audit trace' not found"
+                )
+
                 # Lab 2: Scope isolation presets including failure & handoff >8 KiB
                 for preset, expect_pass in [("caseAlias", False), ("ancestor", False), ("traversal", False), ("handoff", False), ("disjoint", True)]:
                     page.locator(f"[data-scope-preset='{preset}']").click()
@@ -91,6 +135,47 @@ def verify(screenshots_dir: Path | None) -> None:
                 assert page.locator("#ucb-score-direct").inner_text() == before_ucb, "infra error altered UCB score"
                 page.locator("#ucb-btn-pass").click()
                 assert page.locator("#ucb-score-direct").inner_text() != before_ucb
+
+                # Populate #ucb-log until it overflows, verify ArrowDown keyboard scroll and axe-core rules
+                for _ in range(6):
+                    page.locator("#ucb-btn-infra").click()
+                if not ucb_log.evaluate("el => el.scrollHeight > el.clientHeight"):
+                    ucb_log.evaluate(
+                        """el => {
+                          const lines = (el.textContent || '').split('\\n').filter(Boolean);
+                          while (el.scrollHeight <= el.clientHeight) {
+                            lines.push(`[audit] trace_entry=${lines.length + 1} arm=Direct -> reward_recorded=false`);
+                            el.textContent = lines.join('\\n');
+                          }
+                        }"""
+                    )
+                assert ucb_log.evaluate("el => el.scrollHeight > el.clientHeight"), (
+                    f"{label}: #ucb-log expected vertical overflow"
+                )
+                ucb_log.evaluate("el => { el.scrollTop = 0; }")
+                ucb_log.focus()
+                page.keyboard.press("ArrowDown")
+                page.wait_for_function(
+                    "() => document.querySelector('#ucb-log').scrollTop > 0",
+                    timeout=2000,
+                )
+                scroll_top = ucb_log.evaluate("el => el.scrollTop")
+                assert scroll_top > 0, (
+                    f"{label}: #ucb-log did not scroll down via keyboard (scrollTop={scroll_top})"
+                )
+
+                axe_results = axe.run(
+                    page,
+                    options={
+                        "runOnly": {
+                            "type": "rule",
+                            "values": ["scrollable-region-focusable", "aria-prohibited-attr"],
+                        }
+                    },
+                )
+                violations = axe_results.response.get("violations", [])
+                assert not violations, f"{label}: axe-core violations: {violations}"
+
                 page.locator("#j-samples").fill("10")
                 assert "insufficient_samples" in page.locator("#judge-decision").inner_text()
                 page.locator("#j-samples").fill("42")
