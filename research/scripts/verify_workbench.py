@@ -72,7 +72,32 @@ def verify_sticky_strip_accessibility(page, label: str, viewport: dict[str, int]
         f"{label}: expected --section-strip-height={strip_metrics['height']}px, got {strip_metrics['cssVar']!r}"
     )
 
-    # 2. Verify all five .strip-link anchor jumps reveal target .section-num below .section-strip
+    # 2. Verify hero CTA and all five .strip-link anchor jumps keep .section-strip pinned and reveal .section-num below it
+    page.evaluate("window.scrollTo(0, 0)")
+    wait_for_scroll_settle(page)
+    page.locator(".hero-actions a[href='#scheduler-lab']").click()
+    wait_for_scroll_settle(page)
+    hero_jump_info = page.evaluate("""() => {
+      const strip = document.querySelector('.section-strip').getBoundingClientRect();
+      const kicker = document.querySelector('#scheduler-lab .section-num').getBoundingClientRect();
+      return {
+        stripTop: strip.top,
+        stripBottom: strip.bottom,
+        kickerTop: kicker.top,
+        kickerBottom: kicker.bottom,
+        viewportHeight: window.innerHeight,
+      };
+    }""")
+    assert hero_jump_info["stripTop"] <= 0.5, (
+        f"{label}: hero CTA jump to #scheduler-lab unpinned .section-strip: {hero_jump_info}"
+    )
+    assert hero_jump_info["kickerTop"] >= hero_jump_info["stripBottom"] - 0.5, (
+        f"{label}: hero CTA jump to #scheduler-lab obscured .section-num: {hero_jump_info}"
+    )
+    assert hero_jump_info["kickerBottom"] <= hero_jump_info["viewportHeight"] + 0.5, (
+        f"{label}: hero CTA jump to #scheduler-lab pushed .section-num below viewport: {hero_jump_info}"
+    )
+
     strip_links = page.locator(".section-strip .strip-link")
     link_count = strip_links.count()
     assert link_count == 5, f"{label}: expected 5 .strip-link anchors, found {link_count}"
@@ -88,6 +113,7 @@ def verify_sticky_strip_accessibility(page, label: str, viewport: dict[str, int]
               const section = document.querySelector(selector);
               const kicker = section.querySelector('.section-num').getBoundingClientRect();
               return {
+                stripTop: strip.top,
                 stripBottom: strip.bottom,
                 kickerTop: kicker.top,
                 kickerBottom: kicker.bottom,
@@ -95,6 +121,9 @@ def verify_sticky_strip_accessibility(page, label: str, viewport: dict[str, int]
               };
             }""",
             href,
+        )
+        assert jump_info["stripTop"] <= 0.5, (
+            f"{label}: anchor jump {href} unpinned .section-strip: {jump_info}"
         )
         assert jump_info["kickerTop"] >= jump_info["stripBottom"] - 0.5, (
             f"{label}: anchor jump {href} obscured .section-num: {jump_info}"

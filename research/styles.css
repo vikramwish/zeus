@@ -107,16 +107,6 @@ svg {
   box-shadow: 0 0 0 2px var(--night);
 }
 
-a,
-button,
-input,
-select,
-textarea,
-summary,
-[tabindex] {
-  scroll-margin-top: calc(var(--section-strip-height) + var(--section-strip-gap));
-}
-
 .skip-link {
   position: absolute;
   left: -9999px;
@@ -427,7 +417,6 @@ main {
 .lab-section {
   padding-block: 2rem 2.25rem;
   border-bottom: 1px solid var(--rule);
-  scroll-margin-top: calc(var(--section-strip-height) + var(--section-strip-gap));
 }
 
 .lab-section:last-child {
