@@ -55,8 +55,9 @@ pub fn digest(bytes: &[u8]) -> String {
     std::str::from_utf8(&out).unwrap_or_default().to_owned()
 }
 fn excluded(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
     matches!(
-        name,
+        lower.as_str(),
         ".git"
             | "node_modules"
             | "target"
@@ -67,7 +68,7 @@ fn excluded(name: &str) -> bool {
             | ".aws"
             | ".hermes"
             | ".native-agent"
-            | ".DS_Store"
+            | ".ds_store"
             | "auth.json"
             | "credentials.json"
             | "id_rsa"
@@ -82,16 +83,16 @@ fn excluded(name: &str) -> bool {
             | ".kube"
             | ".gnupg"
             | ".terraform"
-    ) || name == ".env"
-        || name.starts_with(".env.")
-        || name.ends_with(".pem")
-        || name.ends_with(".key")
-        || name.ends_with(".p12")
-        || name.ends_with(".pfx")
-        || name.ends_with(".jks")
-        || name.ends_with(".keystore")
-        || name.ends_with(".tfstate")
-        || name.ends_with(".tfstate.backup")
+    ) || lower == ".env"
+        || lower.starts_with(".env.")
+        || lower.ends_with(".pem")
+        || lower.ends_with(".key")
+        || lower.ends_with(".p12")
+        || lower.ends_with(".pfx")
+        || lower.ends_with(".jks")
+        || lower.ends_with(".keystore")
+        || lower.ends_with(".tfstate")
+        || lower.ends_with(".tfstate.backup")
 }
 
 /// Conservative content check for credentials in ordinary text files. Matches
@@ -1100,5 +1101,35 @@ mod tests {
         // Short decoys should never trigger false positives.
         let decoy = format!("// {}{}{}123 {}", "sk-", "short AKIA", "123 ", "AIza_short");
         assert_eq!(secret_like(&decoy), None);
+    }
+
+    #[test]
+    fn discover_skills_skips_mixed_case_excluded_dirs_and_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        fs::create_dir_all(source.join("skills/good")).unwrap();
+        fs::write(source.join("skills/good/SKILL.md"), "hello").unwrap();
+        fs::write(source.join("skills/README.md"), "ignored").unwrap();
+        let ws = Workspace::snapshot(&source, &tmp.path().join("candidate")).unwrap();
+        // Plant mixed-case excluded entries directly in candidate to test discover_skills.
+        fs::create_dir_all(ws.root.join("skills/.AWS")).unwrap();
+        fs::write(ws.root.join("skills/.AWS/SKILL.md"), "secret").unwrap();
+        fs::write(ws.root.join("skills/.ENV"), "SECRET=1").unwrap();
+        fs::write(ws.root.join("skills/.Env.local"), "SECRET=2").unwrap();
+        fs::write(ws.root.join("skills/Credentials.json"), "{}").unwrap();
+        fs::write(ws.root.join("skills/.DS_Store"), "meta").unwrap();
+
+        let discovered = ws.discover_skills().unwrap();
+        assert_eq!(discovered.names, vec!["good".to_owned()]);
+        assert_eq!(
+            discovered.skipped,
+            vec![
+                "skills/.AWS".to_owned(),
+                "skills/.DS_Store".to_owned(),
+                "skills/.ENV".to_owned(),
+                "skills/.Env.local".to_owned(),
+                "skills/Credentials.json".to_owned(),
+            ]
+        );
     }
 }
