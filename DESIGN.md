@@ -21,7 +21,7 @@ All interactive surfaces and plates use the shared palette from `research/script
 - `--hair`: `#EAE4D5` (Subtle grid hairlines)
 - `--ink`: `#15181E` (Primary obsidian ink)
 - `--graphite`: `#4A505A` (Secondary prose, WCAG AA >= 4.5:1 on `--paper` and `--surface`)
-- `--muted`: `#5E646E` (Captions & table labels, accessible contrast on `--paper`)
+- `--muted`: `#565C66` (Captions & table labels, accessible contrast on `--paper`)
 - `--bolt`: `#D93B21` / `--bolt-text`: `#B82D16` (Zeus vermilion accent, capability gates, rejections)
 - `--teal`: `#156654` / `--teal-soft`: `#EEF6F3` (Seatbelt / bwrap trust anchor, verified pass)
 - `--slate`: `#28527D` / `--slate-soft`: `#EFF4F9` (Parallel workers, UCB exploration, worker handoffs)
