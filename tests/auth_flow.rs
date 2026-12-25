@@ -993,3 +993,66 @@ fn backward_compat_auth_json_and_jwks_cache_reuse() {
         "expected JWKS to be cached across validations on the same AuthStore"
     );
 }
+
+#[test]
+fn delayed_login_callback_after_logout_does_not_restore_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap().join("auth");
+    let mock = Fixture::new();
+    let store = AuthStore::for_test(&root, &mock.base, Duration::from_secs(10)).unwrap();
+    mock.login(&store, auth::LoginMode::Continue).unwrap();
+    assert!(status(&store).unwrap().signed_in);
+
+    let (present_tx, present_rx) = std::sync::mpsc::channel();
+    let (release_cb_tx, release_cb_rx) = std::sync::mpsc::channel();
+
+    std::thread::scope(|scope| {
+        let login_handle = scope.spawn(|| {
+            let mut browser = None;
+            let res = auth::login(&store, auth::LoginMode::Continue, |url| {
+                let url = url.to_owned();
+                present_tx.send(()).unwrap();
+                browser = Some(std::thread::spawn(move || {
+                    release_cb_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    let _ = ureq::AgentBuilder::new()
+                        .try_proxy_from_env(false)
+                        .timeout(Duration::from_secs(5))
+                        .build()
+                        .get(&url)
+                        .call();
+                }));
+                Ok(())
+            });
+            if let Some(browser) = browser {
+                browser.join().unwrap();
+            }
+            res
+        });
+
+        present_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Logout while the browser callback is still delayed; bumps generation and clears credentials.
+        logout(&store).unwrap();
+        assert!(!status(&store).unwrap().signed_in);
+
+        // Allow the delayed browser callback to return and finish token exchange.
+        release_cb_tx.send(()).unwrap();
+
+        let err = login_handle.join().unwrap().unwrap_err();
+        assert_eq!(err, auth::AuthError::SignedOut);
+    });
+
+    // Signed-out state must remain intact; delayed callback must not restore credentials.
+    let st = status(&store).unwrap();
+    assert!(!st.signed_in);
+    assert!(st.needs_login);
+    assert_eq!(
+        auth::access_token(&store).unwrap_err(),
+        auth::AuthError::SignedOut
+    );
+    let saved_str = std::fs::read_to_string(root.join("auth.json")).unwrap();
+    assert!(!saved_str.contains("access-initial"));
+    assert!(!saved_str.contains("refresh-initial"));
+    let saved: Value = serde_json::from_str(&saved_str).unwrap();
+    assert!(saved["credentials"].is_null());
+}

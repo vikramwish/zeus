@@ -818,7 +818,7 @@ pub fn login<F>(store: &AuthStore, mode: LoginMode, present: F) -> Result<AuthSt
 where
     F: FnOnce(&str) -> Result<()>,
 {
-    let (host_id, registered, _snapshot_generation) = {
+    let (host_id, registered, snapshot_generation) = {
         let _lock = store.lock_shared()?;
         let saved = store.load()?;
         let registered = if mode == LoginMode::Continue {
@@ -899,6 +899,13 @@ where
     let tokens = credentials(reply, nonce, None)?;
     let _lock = store.lock_exclusive()?;
     let mut saved = store.load()?;
+    if saved.generation != snapshot_generation {
+        return Err(if saved.credentials.is_none() {
+            AuthError::SignedOut
+        } else {
+            AuthError::Busy
+        });
+    }
     if mode == LoginMode::Continue {
         if let Some(current) = &saved.registration {
             if current.subject != claims.sub || current.client_id != client {
