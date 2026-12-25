@@ -34,7 +34,11 @@ def verify(screenshots_dir: Path | None) -> None:
     try:
         with sync_playwright() as p:
             browser = p.chromium.launch()
-            for label, viewport in [("desktop-1440", {"width": 1440, "height": 900}), ("mobile-390", {"width": 390, "height": 844})]:
+            for label, viewport in [
+                ("desktop-1440", {"width": 1440, "height": 900}),
+                ("mobile-390", {"width": 390, "height": 844}),
+                ("reflow-320", {"width": 320, "height": 640}),
+            ]:
                 context = browser.new_context(viewport=viewport)
                 page = context.new_page()
                 console_errors: list[str] = []
@@ -96,17 +100,119 @@ def verify(screenshots_dir: Path | None) -> None:
                 page.locator("#j-samples").fill("42")
                 assert "Rank" in page.locator("#judge-decision").inner_text()
 
-                # Lab 4: Field trials search + no-match empty state + recovery
+                # Lab 4: Field trials semantics, keyboard focus retention, search + empty state + recovery
+                caption_text = page.locator("#trials-table caption").inner_text().strip()
+                assert caption_text, f"{label}: #trials-table caption is missing or empty"
+                assert page.locator("#trials-table thead th[scope='col']").count() == 9, (
+                    f"{label}: expected 9 th[scope='col'] headers in #trials-table"
+                )
+
+                first_row = page.locator("#trials-tbody tr:first-child")
+                first_btn = first_row.locator("button.trial-select-btn")
+                second_row = page.locator("#trials-tbody tr:nth-child(2)")
+                second_btn = second_row.locator("button.trial-select-btn")
+
+                first_btn.focus()
+                page.keyboard.press("Enter")
+                active_after_enter = page.evaluate(
+                    "() => ({ tag: document.activeElement?.tagName, text: document.activeElement?.textContent?.trim() })"
+                )
+                assert active_after_enter == {"tag": "BUTTON", "text": "T01"}, (
+                    f"{label}: Enter dropped focus from T01 button: {active_after_enter}"
+                )
+                assert first_btn.get_attribute("aria-pressed") == "true", f"{label}: T01 aria-pressed not true"
+                assert first_row.get_attribute("data-selected") == "true", f"{label}: T01 data-selected not true"
+                assert "T01" in page.locator("#trial-detail").inner_text(), f"{label}: #trial-detail did not update to T01"
+
+                second_btn.focus()
+                page.keyboard.press("Space")
+                active_after_space = page.evaluate(
+                    "() => ({ tag: document.activeElement?.tagName, text: document.activeElement?.textContent?.trim() })"
+                )
+                assert active_after_space == {"tag": "BUTTON", "text": "T02"}, (
+                    f"{label}: Space dropped focus from T02 button: {active_after_space}"
+                )
+                assert second_btn.get_attribute("aria-pressed") == "true", f"{label}: T02 aria-pressed not true"
+                assert first_btn.get_attribute("aria-pressed") == "false", f"{label}: T01 aria-pressed did not reset"
+                assert second_row.get_attribute("data-selected") == "true", f"{label}: T02 data-selected not true"
+                assert first_row.get_attribute("data-selected") == "false", f"{label}: T01 data-selected did not reset"
+                assert "T02" in page.locator("#trial-detail").inner_text(), f"{label}: #trial-detail did not update to T02"
+
+                # Pointer click on a non-button cell still selects the row cleanly
+                third_row = page.locator("#trials-tbody tr:nth-child(3)")
+                third_row.locator("td:nth-child(2)").click()
+                assert third_row.locator("button.trial-select-btn").get_attribute("aria-pressed") == "true", (
+                    f"{label}: clicking row cell did not select T03"
+                )
+                assert "T03" in page.locator("#trial-detail").inner_text(), f"{label}: #trial-detail did not update to T03"
+
                 page.locator("#trial-search").fill("NO_SUCH_TRIAL_999")
                 assert not page.locator("#trials-empty").is_hidden(), f"{label}: empty state did not appear"
                 page.locator("#trials-clear-btn").click()
                 assert page.locator("#trials-tbody tr").count() == 14, f"{label}: expected 14 trials after clear"
 
-                # Lab 5: Figure plate switching + SVG non-zero box
+                # Lab 5: Figure plate switching + WAI-ARIA tabs + SVG non-zero box
+                def assert_plate_tab_state(expected_idx: int, check_focus: bool = False) -> None:
+                    state = page.evaluate("""() => {
+                      const tabs = Array.from(document.querySelectorAll('#plate-tabs [role="tab"]'));
+                      const panel = document.getElementById('plate-tabpanel');
+                      return {
+                        tabs: tabs.map((t) => ({
+                          id: t.id,
+                          ariaControls: t.getAttribute('aria-controls'),
+                          ariaSelected: t.getAttribute('aria-selected'),
+                          tabindex: t.getAttribute('tabindex'),
+                        })),
+                        panel: panel ? {
+                          role: panel.getAttribute('role'),
+                          tabindex: panel.getAttribute('tabindex'),
+                          ariaLabelledby: panel.getAttribute('aria-labelledby'),
+                        } : null,
+                        activeId: document.activeElement ? document.activeElement.id : null,
+                      };
+                    }""")
+                    tabs = state["tabs"]
+                    panel = state["panel"]
+                    assert len(tabs) == 8, f"{label}: expected 8 plate tabs, got {len(tabs)}"
+                    expected_id = f"plate-tab-{expected_idx}"
+                    for idx, tab in enumerate(tabs):
+                        assert tab["id"] == f"plate-tab-{idx}", f"{label}: unexpected tab id {tab['id']!r}"
+                        assert tab["ariaControls"] == "plate-tabpanel", f"{label}: tab {idx} missing aria-controls"
+                        if idx == expected_idx:
+                            assert tab["ariaSelected"] == "true", f"{label}: tab {idx} expected aria-selected=true"
+                            assert tab["tabindex"] == "0", f"{label}: tab {idx} expected tabindex=0"
+                        else:
+                            assert tab["ariaSelected"] == "false", f"{label}: tab {idx} expected aria-selected=false"
+                            assert tab["tabindex"] == "-1", f"{label}: tab {idx} expected tabindex=-1"
+                    assert panel is not None, f"{label}: #plate-tabpanel missing"
+                    assert panel["role"] == "tabpanel", f"{label}: #plate-tabpanel missing role=tabpanel"
+                    assert panel["tabindex"] == "0", f"{label}: #plate-tabpanel missing tabindex=0"
+                    assert panel["ariaLabelledby"] == expected_id, (
+                        f"{label}: #plate-tabpanel aria-labelledby={panel['ariaLabelledby']!r}, expected {expected_id!r}"
+                    )
+                    if check_focus:
+                        assert state["activeId"] == expected_id, (
+                            f"{label}: expected focus on {expected_id!r}, got {state['activeId']!r}"
+                        )
+
+                assert_plate_tab_state(0)
                 page.locator("[data-plate-id='fig4']").click()
+                assert_plate_tab_state(3)
                 box = page.locator("#plate-image").bounding_box()
                 assert box and box["width"] > 200 and box["height"] > 100, f"{label}: plate image failed to render"
+
+                page.locator("#plate-tab-3").focus()
+                page.keyboard.press("End")
+                assert_plate_tab_state(7, check_focus=True)
+                page.keyboard.press("Home")
+                assert_plate_tab_state(0, check_focus=True)
+                page.keyboard.press("ArrowRight")
+                assert_plate_tab_state(1, check_focus=True)
+                page.keyboard.press("ArrowLeft")
+                assert_plate_tab_state(0, check_focus=True)
+
                 page.locator("[data-plate-id='fig1']").click()
+                assert_plate_tab_state(0)
 
                 if screenshots_dir is not None:
                     screenshots_dir.mkdir(parents=True, exist_ok=True)
@@ -124,10 +230,10 @@ def verify(screenshots_dir: Path | None) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Verify research/index.html with Playwright.")
-    parser.add_argument("--screenshots-dir", type=Path, default=None, help="Directory to write 1440px and 390px PNG captures.")
+    parser.add_argument("--screenshots-dir", type=Path, default=None, help="Directory to write 1440px, 390px, and 320px PNG captures.")
     args = parser.parse_args()
     verify(args.screenshots_dir)
-    print("Workbench Playwright verification passed (1440px & 390px).")
+    print("Workbench Playwright verification passed (1440px, 390px & 320px).")
 
 
 if __name__ == "__main__":
