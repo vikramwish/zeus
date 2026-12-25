@@ -63,6 +63,6 @@ jobs:
         run: python3 research/scripts/build_figures.py --check
       - name: Verify interactive workbench (1440px & 390px)
         run: |
-          python3 -m pip install --quiet playwright
+          python3 -m pip install --quiet playwright axe-playwright-python
           python3 -m playwright install --with-deps chromium
           python3 research/scripts/verify_workbench.py
