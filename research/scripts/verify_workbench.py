@@ -125,7 +125,7 @@ def verify_sticky_strip_accessibility(page, label: str, viewport: dict[str, int]
           return {
             tag: el.tagName.toLowerCase(),
             id: el.id || '',
-            trialId: el.dataset ? (el.dataset.trialId || '') : '',
+            trialId: el.closest('tr[data-trial-id]')?.dataset.trialId || '',
             inStrip: strip.contains(el),
             top: rect.top,
             bottom: rect.bottom,
