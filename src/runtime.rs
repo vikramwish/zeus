@@ -117,57 +117,75 @@ impl Audit {
         Ok(id)
     }
 }
-struct McpRegistry {
-    servers: Mutex<Vec<(String, McpClient)>>,
+struct McpState {
+    servers: Vec<(String, McpClient)>,
     dispatch: HashMap<String, (usize, String)>,
+}
+struct McpRegistry {
+    state: Mutex<McpState>,
 }
 impl McpRegistry {
     fn empty() -> Self {
         Self {
-            servers: Mutex::new(Vec::new()),
-            dispatch: HashMap::new(),
+            state: Mutex::new(McpState {
+                servers: Vec::new(),
+                dispatch: HashMap::new(),
+            }),
         }
     }
-    fn register(&mut self, server: String, client: McpClient) -> Result<(), String> {
-        let servers = self.servers.get_mut().map_err(|_| "MCP lock poisoned")?;
-        let server_index = servers.len();
-        for tool in client.schemas() {
-            let name = tool["function"]["name"]
-                .as_str()
-                .ok_or("MCP tool missing function name")?;
-            let qualified = format!("mcp__{server}__{name}");
-            if self
-                .dispatch
-                .insert(qualified.clone(), (server_index, name.to_owned()))
-                .is_some()
-            {
-                return Err(format!("duplicate MCP qualified tool name: {qualified}"));
+    fn register(&self, server: String, client: McpClient) -> Result<(), String> {
+        self.register_all(std::iter::once((server, client)))
+    }
+    fn register_all(
+        &self,
+        entries: impl IntoIterator<Item = (String, McpClient)>,
+    ) -> Result<(), String> {
+        let mut state = self.state.lock().map_err(|_| "MCP lock poisoned")?;
+        let base_index = state.servers.len();
+        let mut pending_servers = Vec::new();
+        let mut pending_dispatch = HashMap::new();
+        for (offset, (server, client)) in entries.into_iter().enumerate() {
+            let server_index = base_index + offset;
+            for tool in client.schemas() {
+                let name = tool["function"]["name"]
+                    .as_str()
+                    .ok_or("MCP tool missing function name")?;
+                let qualified = format!("mcp__{server}__{name}");
+                if state.dispatch.contains_key(&qualified)
+                    || pending_dispatch
+                        .insert(qualified.clone(), (server_index, name.to_owned()))
+                        .is_some()
+                {
+                    return Err(format!("duplicate MCP qualified tool name: {qualified}"));
+                }
+                if qualified.len() > 64
+                    || !qualified
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                {
+                    return Err(
+                        "MCP tool name cannot be represented by model function protocol".into(),
+                    );
+                }
             }
-            if qualified.len() > 64
-                || !qualified
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-            {
-                return Err(
-                    "MCP tool name cannot be represented by model function protocol".into(),
-                );
-            }
+            pending_servers.push((server, client));
         }
-        servers.push((server, client));
+        state.servers.extend(pending_servers);
+        state.dispatch.extend(pending_dispatch);
         Ok(())
     }
     fn call(&self, qualified_name: &str, args: Value) -> Result<Value, String> {
-        let (server_index, raw_tool_name) = self
+        let state = &mut *self.state.lock().map_err(|_| "MCP lock poisoned")?;
+        let (server_index, raw_tool_name) = state
             .dispatch
             .get(qualified_name)
             .ok_or_else(|| "unknown MCP capability".to_string())?;
-        let mut servers = self.servers.lock().map_err(|_| "MCP lock poisoned")?;
-        servers[*server_index].1.call(raw_tool_name, args)
+        state.servers[*server_index].1.call(raw_tool_name, args)
     }
     fn schemas(&self) -> Vec<Value> {
         let mut tools = Vec::new();
-        if let Ok(servers) = self.servers.lock() {
-            for (server, client) in servers.iter() {
+        if let Ok(state) = self.state.lock() {
+            for (server, client) in &state.servers {
                 for tool in client.schemas() {
                     if let Some(name) = tool["function"]["name"].as_str() {
                         let mut tool = tool.clone();
@@ -816,7 +834,7 @@ fn run_inner(
         .collect();
     let audit = Audit::new(&run_dir.join("events.jsonl"))?;
     audit.record("start",json!({"task":job.task,"source":job.source,"candidate":workspace.root,"strategy":strategy,"model":job.model,"context":job.context}))?;
-    let mut mcp = McpRegistry::empty();
+    let mcp = McpRegistry::empty();
     for config in &job.mcp {
         let client = McpClient::connect(&McpConfig {
             name: config.name.clone(),
@@ -1246,7 +1264,7 @@ for line in sys.stdin:
             if reverse {
                 configs.reverse();
             }
-            let mut mcp = McpRegistry::empty();
+            let mcp = McpRegistry::empty();
             for config in &configs {
                 mcp.register(config.name.clone(), McpClient::connect(config).unwrap())
                     .unwrap();
@@ -1360,7 +1378,7 @@ for line in sys.stdin:
             "expected near-2 MiB schema payload, got {schema_bytes} bytes"
         );
 
-        let mut mcp = McpRegistry::empty();
+        let mcp = McpRegistry::empty();
         mcp.register(cfg.name.clone(), client).unwrap();
         let host = Host {
             shared: Arc::new(Shared {
@@ -1406,9 +1424,9 @@ for line in sys.stdin:
 
         let clone_start = std::time::Instant::now();
         {
-            let servers = host.shared.mcp.servers.lock().unwrap();
+            let state = host.shared.mcp.state.lock().unwrap();
             for _ in 0..iterations {
-                let cloned = std::hint::black_box(servers[0].1.schemas().to_vec());
+                let cloned = std::hint::black_box(state.servers[0].1.schemas().to_vec());
                 assert_eq!(cloned.len(), 1);
             }
         }
@@ -1424,6 +1442,106 @@ for line in sys.stdin:
             host.perform("mcp__large__missing", &args).unwrap_err(),
             "unknown MCP capability"
         );
+    }
+
+    #[test]
+    fn deferred_registration_on_shared_registry_indexes_and_rejects_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("input.txt"), "fixture").unwrap();
+        let shared = Arc::new(Shared {
+            workspace: Workspace::snapshot(&source, &dir.path().join("candidate")).unwrap(),
+            compaction_threshold: agent::DEFAULT_COMPACTION_THRESHOLD,
+            user_write_paths: None,
+            audit: Audit::new(&dir.path().join("events.jsonl")).unwrap(),
+            findings: Mutex::new(vec![]),
+            sources: Mutex::new(std::collections::HashSet::new()),
+            mcp: McpRegistry::empty(),
+            plugins: Mutex::new(PluginRuntime::empty()),
+            verifier: vec![],
+            verifier_timeout: 1,
+            checks: AtomicUsize::new(0),
+            verifier_failed: AtomicBool::new(false),
+            token_budget: None,
+            input_tokens: AtomicU64::new(0),
+            output_tokens: AtomicU64::new(0),
+            model_calls: AtomicU64::new(0),
+        });
+        let host = Host {
+            shared: shared.clone(),
+            authority: Authority::Integrator,
+            worker: None,
+        };
+        let args = json!({"message":"deferred"});
+
+        // Before deferred connections succeed, no MCP tools are advertised or callable.
+        assert!(host
+            .schemas()
+            .iter()
+            .all(|s| !s["function"]["name"].as_str().unwrap().starts_with("mcp__")));
+        assert_eq!(
+            host.perform("mcp__a__echo", &args).unwrap_err(),
+            "unknown MCP capability"
+        );
+
+        // Colliding qualified names in a deferred batch are rejected atomically without
+        // leaving any partial entries registered.
+        let colliding = [config("a", "b__echo"), config("a__b", "echo")]
+            .into_iter()
+            .map(|cfg| {
+                let client = McpClient::connect(&cfg).unwrap();
+                (cfg.name, client)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            shared.mcp.register_all(colliding).unwrap_err(),
+            "duplicate MCP qualified tool name: mcp__a__b__echo"
+        );
+        assert!(host
+            .schemas()
+            .iter()
+            .all(|s| !s["function"]["name"].as_str().unwrap().starts_with("mcp__")));
+        assert_eq!(
+            host.perform("mcp__a__b__echo", &args).unwrap_err(),
+            "unknown MCP capability"
+        );
+
+        // Registering a valid deferred batch through &Arc<Shared> indexes every tool.
+        let valid = [config("a", "echo"), config("a__b", "echo")]
+            .into_iter()
+            .map(|cfg| {
+                let client = McpClient::connect(&cfg).unwrap();
+                (cfg.name, client)
+            })
+            .collect::<Vec<_>>();
+        shared.mcp.register_all(valid).unwrap();
+        for server in ["a", "a__b"] {
+            let name = format!("mcp__{server}__echo");
+            assert!(host.schemas().iter().any(|s| s["function"]["name"] == name));
+            let result = host.perform(&name, &args).unwrap();
+            let echoed: Value =
+                serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                echoed,
+                json!({"server":server,"tool":"echo","arguments":args})
+            );
+        }
+
+        // Subsequent registration colliding with an already-indexed qualified name is also rejected.
+        let duplicate = config("a", "echo");
+        let duplicate_client = McpClient::connect(&duplicate).unwrap();
+        assert_eq!(
+            shared
+                .mcp
+                .register(duplicate.name, duplicate_client)
+                .unwrap_err(),
+            "duplicate MCP qualified tool name: mcp__a__echo"
+        );
+        let result = host.perform("mcp__a__echo", &args).unwrap();
+        let echoed: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(echoed, json!({"server":"a","tool":"echo","arguments":args}));
     }
 }
 
