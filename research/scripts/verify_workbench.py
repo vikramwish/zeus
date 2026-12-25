@@ -102,11 +102,68 @@ def verify(screenshots_dir: Path | None) -> None:
                 page.locator("#trials-clear-btn").click()
                 assert page.locator("#trials-tbody tr").count() == 14, f"{label}: expected 14 trials after clear"
 
-                # Lab 5: Figure plate switching + SVG non-zero box
+                # Lab 5: Figure plate switching + WAI-ARIA tabs + SVG non-zero box
+                def assert_plate_tab_state(expected_idx: int, check_focus: bool = False) -> None:
+                    state = page.evaluate("""() => {
+                      const tabs = Array.from(document.querySelectorAll('#plate-tabs [role="tab"]'));
+                      const panel = document.getElementById('plate-tabpanel');
+                      return {
+                        tabs: tabs.map((t) => ({
+                          id: t.id,
+                          ariaControls: t.getAttribute('aria-controls'),
+                          ariaSelected: t.getAttribute('aria-selected'),
+                          tabindex: t.getAttribute('tabindex'),
+                        })),
+                        panel: panel ? {
+                          role: panel.getAttribute('role'),
+                          tabindex: panel.getAttribute('tabindex'),
+                          ariaLabelledby: panel.getAttribute('aria-labelledby'),
+                        } : null,
+                        activeId: document.activeElement ? document.activeElement.id : null,
+                      };
+                    }""")
+                    tabs = state["tabs"]
+                    panel = state["panel"]
+                    assert len(tabs) == 8, f"{label}: expected 8 plate tabs, got {len(tabs)}"
+                    expected_id = f"plate-tab-{expected_idx}"
+                    for idx, tab in enumerate(tabs):
+                        assert tab["id"] == f"plate-tab-{idx}", f"{label}: unexpected tab id {tab['id']!r}"
+                        assert tab["ariaControls"] == "plate-tabpanel", f"{label}: tab {idx} missing aria-controls"
+                        if idx == expected_idx:
+                            assert tab["ariaSelected"] == "true", f"{label}: tab {idx} expected aria-selected=true"
+                            assert tab["tabindex"] == "0", f"{label}: tab {idx} expected tabindex=0"
+                        else:
+                            assert tab["ariaSelected"] == "false", f"{label}: tab {idx} expected aria-selected=false"
+                            assert tab["tabindex"] == "-1", f"{label}: tab {idx} expected tabindex=-1"
+                    assert panel is not None, f"{label}: #plate-tabpanel missing"
+                    assert panel["role"] == "tabpanel", f"{label}: #plate-tabpanel missing role=tabpanel"
+                    assert panel["tabindex"] == "0", f"{label}: #plate-tabpanel missing tabindex=0"
+                    assert panel["ariaLabelledby"] == expected_id, (
+                        f"{label}: #plate-tabpanel aria-labelledby={panel['ariaLabelledby']!r}, expected {expected_id!r}"
+                    )
+                    if check_focus:
+                        assert state["activeId"] == expected_id, (
+                            f"{label}: expected focus on {expected_id!r}, got {state['activeId']!r}"
+                        )
+
+                assert_plate_tab_state(0)
                 page.locator("[data-plate-id='fig4']").click()
+                assert_plate_tab_state(3)
                 box = page.locator("#plate-image").bounding_box()
                 assert box and box["width"] > 200 and box["height"] > 100, f"{label}: plate image failed to render"
+
+                page.locator("#plate-tab-3").focus()
+                page.keyboard.press("End")
+                assert_plate_tab_state(7, check_focus=True)
+                page.keyboard.press("Home")
+                assert_plate_tab_state(0, check_focus=True)
+                page.keyboard.press("ArrowRight")
+                assert_plate_tab_state(1, check_focus=True)
+                page.keyboard.press("ArrowLeft")
+                assert_plate_tab_state(0, check_focus=True)
+
                 page.locator("[data-plate-id='fig1']").click()
+                assert_plate_tab_state(0)
 
                 if screenshots_dir is not None:
                     screenshots_dir.mkdir(parents=True, exist_ok=True)
