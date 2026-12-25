@@ -725,6 +725,12 @@ main {
   padding-bottom: 0.25rem;
 }
 
+.gantt-scroll:focus-visible {
+  outline: 2px solid var(--bolt);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
+}
+
 .gantt-lanes {
   min-width: 520px;
   display: grid;
@@ -960,6 +966,12 @@ main {
   overflow-wrap: anywhere;
   max-height: 185px;
   overflow-y: auto;
+}
+
+.log-box:focus-visible {
+  outline: 2px solid var(--bolt);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
 }
 
 /* ── Lab 4: Field Trials Explorer ─────────────────────────────────────── */

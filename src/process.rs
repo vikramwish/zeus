@@ -5,10 +5,6 @@ use std::{
     io::Read,
     path::PathBuf,
     process::{Command, Stdio},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
     time::{Duration, Instant},
 };
 
@@ -154,56 +150,144 @@ fn literal(path: &Path) -> Result<String, String> {
         s.replace('\\', "\\\\").replace('"', "\\\"")
     ))
 }
-fn capture(
-    mut reader: impl Read + std::os::fd::AsRawFd + Send + 'static,
-    over: Arc<AtomicBool>,
-    expired: Arc<AtomicBool>,
-    deadline: Instant,
-) -> std::thread::JoinHandle<std::io::Result<Vec<u8>>> {
-    std::thread::spawn(move || {
-        let mut result = Vec::new();
-        let mut buf = [0; 8192];
-        loop {
-            let now = Instant::now();
-            if now >= deadline {
-                expired.store(true, Ordering::Relaxed);
-                break;
+const MAX_PIPE_BYTES: usize = 128 * 1024;
+const POST_EXIT_DRAIN_GRACE: Duration = Duration::from_millis(250);
+const MAX_IDLE_POLL_MS: u64 = 50;
+
+#[derive(Clone, Copy)]
+enum PipeKind {
+    Launch,
+    Stdout,
+    Stderr,
+}
+
+struct PipeSlot<R> {
+    reader: Option<R>,
+    buf: Vec<u8>,
+}
+
+impl<R: Read + std::os::fd::AsRawFd> PipeSlot<R> {
+    fn new(reader: R) -> Self {
+        Self {
+            reader: Some(reader),
+            buf: Vec::new(),
+        }
+    }
+
+    fn raw_fd(&self) -> Option<i32> {
+        self.reader.as_ref().map(std::os::fd::AsRawFd::as_raw_fd)
+    }
+
+    fn close(&mut self) {
+        self.reader = None;
+    }
+
+    fn read_once(&mut self, scratch: &mut [u8; 8192]) -> std::io::Result<bool> {
+        let Some(reader) = self.reader.as_mut() else {
+            return Ok(false);
+        };
+        match reader.read(scratch) {
+            Ok(0) => {
+                self.reader = None;
+                Ok(false)
             }
-            // A daemonized descendant can retain a pipe after its leader exits.
-            // Poll before reading so joining collectors also respects the deadline.
-            let mut pollfd = libc::pollfd {
-                fd: reader.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let millis = (deadline - now).as_millis().clamp(1, 100) as i32;
-            let ready = unsafe { libc::poll(&mut pollfd, 1, millis) };
-            if ready < 0 {
-                let error = std::io::Error::last_os_error();
-                if error.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
+            Ok(n) => {
+                let remaining = MAX_PIPE_BYTES.saturating_sub(self.buf.len());
+                self.buf.extend_from_slice(&scratch[..n.min(remaining)]);
+                if n > remaining {
+                    self.reader = None;
+                    Ok(true)
+                } else {
+                    Ok(false)
                 }
-                return Err(error);
             }
-            if ready == 0 {
-                continue;
-            }
-            match reader.read(&mut buf) {
-                Ok(0) => break,
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
-                Ok(n) => {
-                    let remaining = (128 * 1024usize).saturating_sub(result.len());
-                    result.extend_from_slice(&buf[..n.min(remaining)]);
-                    if n > remaining {
-                        over.store(true, Ordering::Relaxed);
-                        break;
-                    }
-                }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+struct PipeSet {
+    launch: PipeSlot<std::os::unix::net::UnixStream>,
+    stdout: PipeSlot<std::process::ChildStdout>,
+    stderr: PipeSlot<std::process::ChildStderr>,
+}
+
+impl PipeSet {
+    fn new(
+        launch: std::os::unix::net::UnixStream,
+        stdout: std::process::ChildStdout,
+        stderr: std::process::ChildStderr,
+    ) -> Self {
+        Self {
+            launch: PipeSlot::new(launch),
+            stdout: PipeSlot::new(stdout),
+            stderr: PipeSlot::new(stderr),
+        }
+    }
+
+    fn has_open(&self) -> bool {
+        self.launch.reader.is_some() || self.stdout.reader.is_some() || self.stderr.reader.is_some()
+    }
+
+    fn close_all(&mut self) {
+        self.launch.close();
+        self.stdout.close();
+        self.stderr.close();
+    }
+
+    fn build_pollfds(&self) -> ([libc::pollfd; 3], [PipeKind; 3], usize) {
+        let mut pollfds = [libc::pollfd {
+            fd: -1,
+            events: 0,
+            revents: 0,
+        }; 3];
+        let mut kinds = [PipeKind::Launch; 3];
+        let mut count = 0;
+        for (kind, fd) in [
+            (PipeKind::Launch, self.launch.raw_fd()),
+            (PipeKind::Stdout, self.stdout.raw_fd()),
+            (PipeKind::Stderr, self.stderr.raw_fd()),
+        ] {
+            if let Some(fd) = fd {
+                pollfds[count] = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                kinds[count] = kind;
+                count += 1;
             }
         }
-        Ok(result)
-    })
+        (pollfds, kinds, count)
+    }
+
+    fn read_kind(&mut self, kind: PipeKind, scratch: &mut [u8; 8192]) -> Result<bool, String> {
+        match kind {
+            PipeKind::Launch => self
+                .launch
+                .read_once(scratch)
+                .map_err(|e| format!("verifier launch channel failed: {e}")),
+            PipeKind::Stdout => self.stdout.read_once(scratch).map_err(|e| e.to_string()),
+            PipeKind::Stderr => self.stderr.read_once(scratch).map_err(|e| e.to_string()),
+        }
+    }
+}
+
+fn kill_group(pid: i32) {
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-pid, libc::SIGKILL);
+    }
+}
+
+fn kill_and_reap(
+    child: &mut std::process::Child,
+    pid: i32,
+) -> std::io::Result<std::process::ExitStatus> {
+    kill_group(pid);
+    let _ = child.kill();
+    child.wait()
 }
 
 /// Run only user-selected verifier argv. macOS Seatbelt is a required boundary;
@@ -486,65 +570,145 @@ fn supervise(
         .map_err(|e| format!("verifier spawn failed: {e}"))?;
     drop(launch_writer);
     let pid = child.id() as i32;
-    let over = Arc::new(AtomicBool::new(false));
-    let expired = Arc::new(AtomicBool::new(false));
-    let launch = capture(launch_reader, over.clone(), expired.clone(), deadline);
-    let stdout = capture(
+    let mut pipes = PipeSet::new(
+        launch_reader,
         child.stdout.take().ok_or("missing stdout")?,
-        over.clone(),
-        expired.clone(),
-        deadline,
-    );
-    let stderr = capture(
         child.stderr.take().ok_or("missing stderr")?,
-        over.clone(),
-        expired.clone(),
-        deadline,
     );
+    let mut scratch = [0u8; 8192];
     let mut timed_out = false;
+    let mut output_limit = false;
+    let mut idle_poll_ms = 1u64;
+
     let status = loop {
+        if crate::cancel::reason().is_some() {
+            let _ = kill_and_reap(&mut child, pid);
+            pipes.close_all();
+            crate::cancel::check()?;
+        }
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
             Err(error) => break Err(error),
             Ok(None) => (),
         }
-        let cancelled = crate::cancel::cancelled();
-        if start.elapsed() >= Duration::from_secs(timeout_secs)
-            || over.load(Ordering::Relaxed)
-            || cancelled
-        {
-            timed_out = start.elapsed() >= Duration::from_secs(timeout_secs);
-            #[cfg(unix)]
-            unsafe {
-                libc::kill(-pid, libc::SIGKILL);
-            }
-            let _ = child.kill();
-            break child.wait();
+        let now = Instant::now();
+        if now >= deadline || output_limit {
+            timed_out = now >= deadline;
+            break kill_and_reap(&mut child, pid);
         }
-        std::thread::sleep(Duration::from_millis(10));
+        let (mut pollfds, kinds, nfds) = pipes.build_pollfds();
+        let remaining_ms = (deadline - now).as_millis().clamp(1, i32::MAX as u128) as i32;
+        let timeout_ms = (idle_poll_ms as i32).min(remaining_ms).max(1);
+        let ready = unsafe { libc::poll(pollfds.as_mut_ptr(), nfds as libc::nfds_t, timeout_ms) };
+        if ready < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                if crate::cancel::reason().is_some() {
+                    let _ = kill_and_reap(&mut child, pid);
+                    pipes.close_all();
+                    crate::cancel::check()?;
+                }
+                continue;
+            }
+            let _ = kill_and_reap(&mut child, pid);
+            pipes.close_all();
+            return Err(error.to_string());
+        }
+        if ready == 0 {
+            idle_poll_ms = (idle_poll_ms * 2).min(MAX_IDLE_POLL_MS);
+            continue;
+        }
+        idle_poll_ms = 1;
+        for i in 0..nfds {
+            let revents = pollfds[i].revents;
+            if revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) == 0 {
+                continue;
+            }
+            match pipes.read_kind(kinds[i], &mut scratch) {
+                Ok(hit_limit) => output_limit |= hit_limit,
+                Err(error) => {
+                    let _ = kill_and_reap(&mut child, pid);
+                    pipes.close_all();
+                    return Err(error);
+                }
+            }
+            if crate::cancel::reason().is_some() {
+                let _ = kill_and_reap(&mut child, pid);
+                pipes.close_all();
+                crate::cancel::check()?;
+            }
+            if output_limit {
+                break;
+            }
+        }
+        if output_limit {
+            break kill_and_reap(&mut child, pid);
+        }
     };
+
     // Kill same-group descendants even on success. setsid/setpgid escape this
     // cleanup: this is not a general hostile-process containment facility.
-    #[cfg(unix)]
-    unsafe {
-        libc::kill(-pid, libc::SIGKILL);
+    kill_group(pid);
+
+    let drain_deadline = (Instant::now() + POST_EXIT_DRAIN_GRACE).min(deadline);
+    while pipes.has_open() {
+        if crate::cancel::reason().is_some() {
+            pipes.close_all();
+            crate::cancel::check()?;
+        }
+        let now = Instant::now();
+        let past_grace = now >= drain_deadline;
+        let timeout_ms = if past_grace {
+            0
+        } else {
+            (drain_deadline - now)
+                .as_millis()
+                .clamp(1, MAX_IDLE_POLL_MS as u128) as i32
+        };
+        let (mut pollfds, kinds, nfds) = pipes.build_pollfds();
+        let ready = unsafe { libc::poll(pollfds.as_mut_ptr(), nfds as libc::nfds_t, timeout_ms) };
+        if ready < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                if crate::cancel::reason().is_some() {
+                    pipes.close_all();
+                    crate::cancel::check()?;
+                }
+                continue;
+            }
+            pipes.close_all();
+            return Err(error.to_string());
+        }
+        if ready == 0 {
+            if past_grace || Instant::now() >= drain_deadline {
+                break;
+            }
+            continue;
+        }
+        for i in 0..nfds {
+            let revents = pollfds[i].revents;
+            if revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) == 0 {
+                continue;
+            }
+            if pipes.read_kind(kinds[i], &mut scratch)? {
+                output_limit = true;
+            }
+            if crate::cancel::reason().is_some() {
+                pipes.close_all();
+                crate::cancel::check()?;
+            }
+        }
     }
-    let out = stdout.join();
-    let err = stderr.join();
-    let launch = launch
-        .join()
-        .map_err(|_| "verifier launch collector panicked")?
-        .map_err(|e| format!("verifier launch channel failed: {e}"))?;
-    let out = out
-        .map_err(|_| "stdout collector panicked")?
-        .map_err(|e| e.to_string())?;
-    let err = err
-        .map_err(|_| "stderr collector panicked")?
-        .map_err(|e| e.to_string())?;
-    timed_out |= expired.load(Ordering::Relaxed);
+    if pipes.has_open() && !timed_out && !output_limit {
+        timed_out = true;
+    }
+    pipes.close_all();
+
     crate::cancel::check()?;
     let status = status.map_err(|e| e.to_string())?;
-    let output_limit = over.load(Ordering::Relaxed);
+    let launch = pipes.launch.buf;
+    let out = pipes.stdout.buf;
+    let err = pipes.stderr.buf;
     if launch != b"R" {
         return Err(format!(
             "verifier launch failed: {}; {}",
@@ -564,8 +728,268 @@ fn supervise(
 
 #[cfg(test)]
 mod tests {
-    use super::{bubblewrap_args_with_entries, SystemEntry};
+    use super::{bubblewrap_args_with_entries, supervise, SystemEntry};
+    use std::io::Write;
+    use std::os::{fd::AsRawFd, unix::net::UnixStream};
     use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    static SUPERVISE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct CancelResetGuard;
+    impl Drop for CancelResetGuard {
+        fn drop(&mut self) {
+            crate::cancel::reset();
+        }
+    }
+
+    fn run_supervised_with_launch_fd(
+        mut build_command: impl FnMut(i32) -> Command,
+        timeout_secs: u64,
+    ) -> Result<super::ProcessResult, String> {
+        let (launch_reader, mut launch_writer) = UnixStream::pair().unwrap();
+        let launch_fd = launch_writer.as_raw_fd();
+        launch_writer.write_all(b"R").unwrap();
+        let mut command = build_command(launch_fd);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        supervise(
+            command,
+            launch_fd,
+            launch_reader,
+            launch_writer,
+            timeout_secs,
+        )
+    }
+
+    fn run_supervised(command: Command, timeout_secs: u64) -> Result<super::ProcessResult, String> {
+        let mut command = Some(command);
+        run_supervised_with_launch_fd(|_| command.take().unwrap(), timeout_secs)
+    }
+
+    fn kill_detached_pid(pid_file: &std::path::Path) {
+        if let Ok(contents) = std::fs::read_to_string(pid_file) {
+            if let Ok(pid) = contents.trim().parse::<i32>() {
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn supervise_cancels_promptly_with_detached_pipe_holder() {
+        let _lock = SUPERVISE_TEST_LOCK.lock().unwrap();
+        let _guard = CancelResetGuard;
+        crate::cancel::reset();
+        crate::cancel::install().unwrap();
+
+        let temp = tempfile::tempdir().unwrap();
+        let pid_file = temp.path().join("detached.pid");
+        let pid_file_for_thread = pid_file.clone();
+        let signal_time = std::sync::Arc::new(Mutex::new(None::<Instant>));
+        let signal_time_for_thread = signal_time.clone();
+
+        let signaller = std::thread::spawn(move || {
+            let wait_deadline = Instant::now() + Duration::from_secs(5);
+            while !pid_file_for_thread.exists() && Instant::now() < wait_deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                pid_file_for_thread.exists(),
+                "detached child never wrote pid file"
+            );
+            *signal_time_for_thread.lock().unwrap() = Some(Instant::now());
+            unsafe {
+                assert_eq!(libc::kill(std::process::id() as i32, libc::SIGTERM), 0);
+            }
+        });
+
+        let script = r#"
+            my ($launch_fd, $pid_file) = @ARGV;
+            POSIX::close($launch_fd);
+            my $child = fork();
+            die "fork failed" unless defined $child;
+            if ($child == 0) {
+                POSIX::setsid() >= 0 or die;
+                open(my $f, '>', $pid_file) or die;
+                print $f $$;
+                close($f);
+                sleep 30;
+                exit 0;
+            }
+            sleep 30;
+        "#;
+        let result = run_supervised_with_launch_fd(
+            |launch_fd| {
+                let mut cmd = Command::new("/usr/bin/perl");
+                cmd.args([
+                    "-MPOSIX",
+                    "-e",
+                    script,
+                    &launch_fd.to_string(),
+                    pid_file.to_str().unwrap(),
+                ]);
+                cmd
+            },
+            30,
+        );
+        signaller.join().unwrap();
+        kill_detached_pid(&pid_file);
+
+        let signalled_at = signal_time.lock().unwrap().expect("signal sent");
+        let elapsed = signalled_at.elapsed();
+        let err = result.unwrap_err();
+        assert!(err.contains("cancelled"), "{err}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "cancellation blocked on detached pipe holder: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn supervise_stops_promptly_on_output_limit_with_lingering_sibling_pipe() {
+        let _lock = SUPERVISE_TEST_LOCK.lock().unwrap();
+        let _guard = CancelResetGuard;
+        crate::cancel::reset();
+
+        let temp = tempfile::tempdir().unwrap();
+        let pid_file = temp.path().join("detached.pid");
+        let script = r#"
+            my ($launch_fd, $pid_file) = @ARGV;
+            POSIX::close($launch_fd);
+            my $child = fork();
+            die "fork failed" unless defined $child;
+            if ($child == 0) {
+                POSIX::setsid() >= 0 or die;
+                POSIX::close(1);
+                open(my $f, '>', $pid_file) or die;
+                print $f $$;
+                close($f);
+                sleep 30;
+                exit 0;
+            }
+            while (!-e $pid_file) { select(undef, undef, undef, 0.01); }
+            $| = 1;
+            print 'x' x (256 * 1024);
+            sleep 30;
+        "#;
+        let start = Instant::now();
+        let result = run_supervised_with_launch_fd(
+            |launch_fd| {
+                let mut cmd = Command::new("/usr/bin/perl");
+                cmd.args([
+                    "-MPOSIX",
+                    "-e",
+                    script,
+                    &launch_fd.to_string(),
+                    pid_file.to_str().unwrap(),
+                ]);
+                cmd
+            },
+            30,
+        )
+        .unwrap();
+        let elapsed = start.elapsed();
+        kill_detached_pid(&pid_file);
+
+        assert!(
+            result.output_limit && !result.success && !result.timed_out,
+            "{result:?}"
+        );
+        assert_eq!(result.stdout.len(), super::MAX_PIPE_BYTES);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "output-limit stop blocked on lingering sibling pipe: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn supervise_detached_pipe_holder_marks_timed_out_within_grace_window() {
+        let _lock = SUPERVISE_TEST_LOCK.lock().unwrap();
+        let _guard = CancelResetGuard;
+        crate::cancel::reset();
+
+        let temp = tempfile::tempdir().unwrap();
+        let pid_file = temp.path().join("detached.pid");
+        let script = r#"
+            my ($launch_fd, $pid_file) = @ARGV;
+            POSIX::close($launch_fd);
+            my $child = fork();
+            die "fork failed" unless defined $child;
+            if ($child == 0) {
+                POSIX::setsid() >= 0 or die;
+                open(my $f, '>', $pid_file) or die;
+                print $f $$;
+                close($f);
+                sleep 30;
+                exit 0;
+            }
+            while (!-e $pid_file) { select(undef, undef, undef, 0.01); }
+            $| = 1;
+            print "before-exit";
+            exit 0;
+        "#;
+        let start = Instant::now();
+        let result = run_supervised_with_launch_fd(
+            |launch_fd| {
+                let mut cmd = Command::new("/usr/bin/perl");
+                cmd.args([
+                    "-MPOSIX",
+                    "-e",
+                    script,
+                    &launch_fd.to_string(),
+                    pid_file.to_str().unwrap(),
+                ]);
+                cmd
+            },
+            30,
+        )
+        .unwrap();
+        let elapsed = start.elapsed();
+        kill_detached_pid(&pid_file);
+
+        assert!(
+            result.timed_out && !result.success && !result.output_limit,
+            "{result:?}"
+        );
+        assert_eq!(result.stdout, "before-exit");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "post-exit drain exceeded grace window: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn supervise_clean_exit_has_low_latency() {
+        let _lock = SUPERVISE_TEST_LOCK.lock().unwrap();
+        let _guard = CancelResetGuard;
+        crate::cancel::reset();
+
+        let mut samples = Vec::with_capacity(50);
+        for _ in 0..50 {
+            let start = Instant::now();
+            let result = run_supervised(Command::new("/usr/bin/true"), 5).unwrap();
+            let elapsed = start.elapsed();
+            assert!(
+                result.success && !result.timed_out && !result.output_limit,
+                "{result:?}"
+            );
+            samples.push(elapsed);
+        }
+        samples.sort();
+        let median = samples[samples.len() / 2];
+        let p95 = samples[(samples.len() * 95) / 100];
+        eprintln!("supervise 50x /usr/bin/true: median={median:?} p95={p95:?}");
+        assert!(
+            median < Duration::from_millis(25),
+            "unexpectedly high clean-exit median: {median:?} (p95={p95:?})"
+        );
+    }
 
     #[test]
     fn bubblewrap_preserves_merged_usr_symlinks_and_skips_nested_ro_file_bind() {
