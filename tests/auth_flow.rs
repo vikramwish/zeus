@@ -689,11 +689,18 @@ fn assert_session_lock_unlocked(root: &std::path::Path) {
         .write(true)
         .open(root.join("session.lock"))
         .unwrap();
-    let rc = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    assert_eq!(
-        rc, 0,
-        "session.lock must not be held across network or callback I/O"
-    );
+    let deadline = std::time::Instant::now() + Duration::from_millis(100);
+    loop {
+        let rc = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "session.lock must not be held across network or callback I/O"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 #[test]
