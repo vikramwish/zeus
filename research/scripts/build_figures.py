@@ -283,7 +283,7 @@ TEST_GROUPS = [
     ]),
     ("Plugins, MCP & Analyzers", [
         "plugin_bundles", "plugin_runtime", "plugin_deadline", "plugin_example",
-        "mcp_protocol", "rea_live", "src/runtime",
+        "mcp_protocol", "mcp_parallel_startup", "rea_live", "src/runtime", "src/plugins",
     ]),
     ("Routing, Judge & Audit Ledger", [
         "policy_learning", "evidence_ledger", "shadow_judge", "audit_trace",

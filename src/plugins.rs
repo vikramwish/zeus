@@ -61,9 +61,9 @@ struct LoadedPlugin {
     exposed: Vec<String>,
     hooks: std::collections::BTreeMap<String, String>,
 }
-struct ConnectedPlugin {
+struct PluginSlot {
     loaded: LoadedPlugin,
-    client: crate::mcp::McpClient,
+    client: Option<crate::mcp::McpClient>,
 }
 pub struct PluginSet {
     skills: Vec<Skill>,
@@ -71,7 +71,7 @@ pub struct PluginSet {
 }
 pub struct PluginRuntime {
     skills: Vec<Skill>,
-    plugins: Vec<ConnectedPlugin>,
+    plugins: Vec<PluginSlot>,
 }
 // Resolve existing ancestors, including symlinks, without requiring state to exist.
 fn resolved_path(path: &Path) -> Result<PathBuf, String> {
@@ -338,19 +338,42 @@ impl PluginSet {
     /// Starts only selected capabilities, after every manifest has been validated by load.
     /// The caller must obtain explicit host-execution approval before calling this.
     pub fn connect(self) -> Result<PluginRuntime, String> {
-        let mut plugins = Vec::new();
-        for loaded in self.plugins {
-            if loaded.config.allowed_tools.is_empty() {
-                continue;
+        self.connect_selected(|loaded| !loaded.config.allowed_tools.is_empty())
+    }
+    /// Starts only hook-enabled plugins concurrently before `run_start`.
+    /// Tool-only plugins remain unloaded in their manifest slots until deferred connection.
+    pub(crate) fn connect_hooks(self) -> Result<PluginRuntime, String> {
+        self.connect_selected(|loaded| !loaded.hooks.is_empty())
+    }
+    fn connect_selected(
+        self,
+        should_connect: impl Fn(&LoadedPlugin) -> bool,
+    ) -> Result<PluginRuntime, String> {
+        let mut indices = Vec::new();
+        let mut configs = Vec::new();
+        for (index, loaded) in self.plugins.iter().enumerate() {
+            if should_connect(loaded) {
+                indices.push(index);
+                configs.push(loaded.config.clone());
             }
-            crate::cancel::check()?;
-            let client = crate::mcp::McpClient::connect(&loaded.config)
-                .map_err(|e| format!("plugin {} connect: {e}", loaded.config.name))?;
-            plugins.push(ConnectedPlugin { loaded, client });
+        }
+        let clients = crate::mcp::connect_many(&configs, |i, e| {
+            format!("plugin {} connect: {e}", configs[i].name)
+        })?;
+        let mut slots: Vec<PluginSlot> = self
+            .plugins
+            .into_iter()
+            .map(|loaded| PluginSlot {
+                loaded,
+                client: None,
+            })
+            .collect();
+        for (index, client) in indices.into_iter().zip(clients) {
+            slots[index].client = Some(client);
         }
         Ok(PluginRuntime {
             skills: self.skills,
-            plugins,
+            plugins: slots,
         })
     }
 }
@@ -361,10 +384,28 @@ impl PluginRuntime {
             plugins: vec![],
         }
     }
+    pub(crate) fn pending_configs(&self) -> Vec<(usize, crate::mcp::McpConfig)> {
+        self.plugins
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| {
+                slot.client.is_none() && !slot.loaded.config.allowed_tools.is_empty()
+            })
+            .map(|(index, slot)| (index, slot.loaded.config.clone()))
+            .collect()
+    }
+    pub(crate) fn attach_clients(&mut self, clients: Vec<(usize, crate::mcp::McpClient)>) {
+        for (index, client) in clients {
+            self.plugins[index].client = Some(client);
+        }
+    }
     pub fn schemas(&self) -> Vec<Value> {
         let mut schemas = Vec::new();
         for plugin in &self.plugins {
-            for schema in plugin.client.schemas() {
+            let Some(client) = &plugin.client else {
+                continue;
+            };
+            for schema in client.schemas() {
                 let name = schema["function"]["name"].as_str().unwrap_or("");
                 if plugin.loaded.exposed.iter().any(|n| n == name) {
                     let mut schema = schema.clone();
@@ -378,10 +419,13 @@ impl PluginRuntime {
     }
     pub fn call(&mut self, name: &str, args: Value) -> Result<Value, String> {
         for plugin in &mut self.plugins {
+            let Some(client) = &mut plugin.client else {
+                continue;
+            };
             for tool in &plugin.loaded.exposed {
                 if name == format!("plugin__{}__{tool}", plugin.loaded.config.name) {
                     crate::cancel::check()?;
-                    return plugin.client.call(tool, args).map_err(|e| {
+                    return client.call(tool, args).map_err(|e| {
                         format!("plugin {} tool {tool}: {e}", plugin.loaded.config.name)
                     });
                 }
@@ -406,12 +450,18 @@ impl PluginRuntime {
         let mut records = Vec::new();
         for plugin in &mut self.plugins {
             if let Some(tool) = plugin.loaded.hooks.get(event) {
+                let client = plugin.client.as_mut().ok_or_else(|| {
+                    format!(
+                        "plugin {} hook {event} ({tool}): plugin not connected",
+                        plugin.loaded.config.name
+                    )
+                })?;
                 crate::cancel::check()?;
                 observe(
                     "plugin_hook_request",
                     json!({"plugin":plugin.loaded.config.name,"event":event,"tool":tool,"payload":payload}),
                 )?;
-                let result = plugin.client.call(tool, payload.clone()).map_err(|e| {
+                let result = client.call(tool, payload.clone()).map_err(|e| {
                     format!(
                         "plugin {} hook {event} ({tool}): {e}",
                         plugin.loaded.config.name
@@ -441,5 +491,54 @@ impl PluginRuntime {
         let mut result = skill.metadata.clone();
         result["content"] = json!(skill.content);
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn connect_hooks_serves_tool_only_plugin_skills_without_connecting_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let state = dir.path().join("state");
+        let bundle = dir.path().join("bundle");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&bundle).unwrap();
+        fs::write(bundle.join("guide.md"), "CACHED_SKILL_CONTENT").unwrap();
+        let manifest = bundle.join("plugin.json");
+        fs::write(
+            &manifest,
+            json!({
+                "version": 1,
+                "name": "toolonly",
+                "command": ["/nonexistent/should/not/spawn"],
+                "tools": ["echo"],
+                "skills": [{"name": "guide", "path": "guide.md"}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let set = PluginSet::load(
+            &[PluginSpec {
+                manifest,
+                allowed_tools: vec!["echo".into()],
+                allowed_hooks: vec![],
+            }],
+            &source,
+            &state,
+        )
+        .unwrap();
+        let runtime = set.connect_hooks().unwrap();
+        assert_eq!(runtime.pending_configs().len(), 1);
+        assert!(runtime.schemas().is_empty());
+        assert_eq!(
+            runtime.skill_catalog()["skills"][0]["name"],
+            "toolonly/guide"
+        );
+        let skill = runtime.read_skill("toolonly/guide").unwrap();
+        assert_eq!(skill["content"], "CACHED_SKILL_CONTENT");
     }
 }
