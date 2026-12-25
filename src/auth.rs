@@ -48,10 +48,14 @@ impl std::fmt::Display for AuthError {
 impl std::error::Error for AuthError {}
 type Result<T> = std::result::Result<T, AuthError>;
 const MAX_JSON: u64 = 1024 * 1024;
+const SESSION_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+const REFRESH_LOCK_TIMEOUT: Duration = Duration::from_secs(25);
+const JWKS_TTL_SECS: u64 = 3600;
 
 /// Not Debug: even internal state must not accidentally print credentials.
 pub struct AuthStore {
     dir: File,
+    agent: ureq::Agent,
     #[cfg(test)]
     test_base: Option<String>,
     #[cfg(test)]
@@ -65,12 +69,12 @@ struct Saved {
     #[serde(default)]
     credentials: Option<Credentials>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Registration {
     client_id: String,
     subject: String,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Credentials {
     access_token: String,
     refresh_token: String,
@@ -238,20 +242,34 @@ impl AuthStore {
         }
         let store = Self {
             dir,
+            agent: agent(),
             #[cfg(test)]
             test_base: None,
             #[cfg(test)]
             callback_timeout: Duration::from_secs(300),
         };
-        let _lock = store.lock()?;
-        if store.open("auth.json")?.is_none() {
-            store.save(&Saved {
-                host_id: host_id()?,
-                registration: None,
-                credentials: None,
-            })?;
-        }
-        let saved = store.load()?;
+        let saved = {
+            let _lock = store.lock_read()?;
+            if store.open("auth.json")?.is_some() {
+                Some(store.load()?)
+            } else {
+                None
+            }
+        };
+        let saved = match saved {
+            Some(saved) => saved,
+            None => {
+                let _lock = store.lock_write()?;
+                if store.open("auth.json")?.is_none() {
+                    store.save(&Saved {
+                        host_id: host_id()?,
+                        registration: None,
+                        credentials: None,
+                    })?;
+                }
+                store.load()?
+            }
+        };
         if !saved.host_id.starts_with("urn:uuid:") || saved.host_id.len() != 45 {
             return Err(AuthError::Storage);
         }
@@ -272,15 +290,19 @@ impl AuthStore {
         safe_file(&file)?;
         Ok(Some(file))
     }
-    fn lock(&self) -> Result<File> {
+    fn check_dir(&self) -> Result<()> {
         let m = self.dir.metadata().map_err(|_| AuthError::Storage)?;
         if m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o777 != 0o700 {
             return Err(AuthError::Storage);
         }
+        Ok(())
+    }
+    fn open_lock_file(&self, name: &str) -> Result<File> {
+        self.check_dir()?;
         let file = from_fd(unsafe {
             libc::openat(
                 self.dir.as_raw_fd(),
-                cstr("session.lock")?.as_ptr(),
+                cstr(name)?.as_ptr(),
                 libc::O_RDWR
                     | libc::O_CREAT
                     | libc::O_NOFOLLOW
@@ -290,12 +312,20 @@ impl AuthStore {
             )
         })?;
         safe_file(&file)?;
-        let deadline = Instant::now() + Duration::from_secs(2);
+        Ok(file)
+    }
+    fn flock_wait(&self, name: &str, op: i32, timeout: Duration) -> Result<File> {
+        let file = self.open_lock_file(name)?;
+        let deadline = Instant::now() + timeout;
         loop {
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            if unsafe { libc::flock(file.as_raw_fd(), op | libc::LOCK_NB) } == 0 {
                 return Ok(file);
             }
-            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EWOULDBLOCK) {
+            let err = std::io::Error::last_os_error().raw_os_error();
+            if err == Some(libc::EINTR) {
+                continue;
+            }
+            if err != Some(libc::EWOULDBLOCK) {
                 return Err(AuthError::Storage);
             }
             if Instant::now() >= deadline {
@@ -303,6 +333,27 @@ impl AuthStore {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+    fn lock_read(&self) -> Result<File> {
+        self.flock_wait("session.lock", libc::LOCK_SH, SESSION_LOCK_TIMEOUT)
+    }
+    fn lock_write(&self) -> Result<File> {
+        self.flock_wait("session.lock", libc::LOCK_EX, SESSION_LOCK_TIMEOUT)
+    }
+    fn lock_refresh(&self) -> Result<File> {
+        self.flock_wait("refresh.lock", libc::LOCK_EX, REFRESH_LOCK_TIMEOUT)
+    }
+    fn refresh_in_progress(&self) -> Result<bool> {
+        let Some(file) = self.open("refresh.lock")? else {
+            return Ok(false);
+        };
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+            return Ok(false);
+        }
+        if std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK) {
+            return Ok(true);
+        }
+        Err(AuthError::Storage)
     }
     fn load(&self) -> Result<Saved> {
         let file = self.open("auth.json")?.ok_or(AuthError::Storage)?;
@@ -315,14 +366,13 @@ impl AuthStore {
         }
         serde_json::from_slice(&bytes).map_err(|_| AuthError::Storage)
     }
-    fn save(&self, saved: &Saved) -> Result<()> {
+    fn save_atomic(&self, target: &str, tmp_prefix: &str, bytes: &[u8]) -> Result<()> {
         // Check existing target too; never silently replace a symlink/hardlink.
-        self.open("auth.json")?;
-        let bytes = serde_json::to_vec(saved).map_err(|_| AuthError::Storage)?;
+        self.open(target)?;
         if bytes.len() as u64 > MAX_JSON {
             return Err(AuthError::Storage);
         }
-        let name = cstr(&format!(".auth-{}.key", random()?))?;
+        let name = cstr(&format!("{tmp_prefix}{}.key", random()?))?;
         let mut file = from_fd(unsafe {
             libc::openat(
                 self.dir.as_raw_fd(),
@@ -333,7 +383,7 @@ impl AuthStore {
         })?;
         let outcome = (|| {
             safe_file(&file)?;
-            file.write_all(&bytes)
+            file.write_all(bytes)
                 .and_then(|_| file.sync_all())
                 .map_err(|_| AuthError::Storage)?;
             if unsafe {
@@ -341,7 +391,7 @@ impl AuthStore {
                     self.dir.as_raw_fd(),
                     name.as_ptr(),
                     self.dir.as_raw_fd(),
-                    cstr("auth.json")?.as_ptr(),
+                    cstr(target)?.as_ptr(),
                 )
             } != 0
             {
@@ -355,6 +405,29 @@ impl AuthStore {
             }
         }
         outcome
+    }
+    fn save(&self, saved: &Saved) -> Result<()> {
+        let bytes = serde_json::to_vec(saved).map_err(|_| AuthError::Storage)?;
+        self.save_atomic("auth.json", ".auth-", &bytes)
+    }
+    fn load_jwks(&self) -> Result<Option<CachedJwks>> {
+        let _lock = self.lock_read()?;
+        let Some(file) = self.open("jwks.json")? else {
+            return Ok(None);
+        };
+        let mut bytes = Vec::new();
+        file.take(MAX_JSON + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| AuthError::Storage)?;
+        if bytes.len() as u64 > MAX_JSON {
+            return Ok(None);
+        }
+        Ok(serde_json::from_slice(&bytes).ok())
+    }
+    fn save_jwks(&self, cached: &CachedJwks) -> Result<()> {
+        let _lock = self.lock_write()?;
+        let bytes = serde_json::to_vec(cached).map_err(|_| AuthError::Storage)?;
+        self.save_atomic("jwks.json", ".jwks-", &bytes)
     }
 }
 impl AuthStore {
@@ -455,7 +528,7 @@ struct Claims {
     nbf: Option<u64>,
     at_hash: Option<String>,
 }
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct Jwk {
     kty: String,
     kid: String,
@@ -468,6 +541,11 @@ struct Jwk {
 }
 #[derive(Deserialize)]
 struct Jwks {
+    keys: Vec<Jwk>,
+}
+#[derive(Serialize, Deserialize)]
+struct CachedJwks {
+    fetched_at: u64,
     keys: Vec<Jwk>,
 }
 fn id_claims(
@@ -494,8 +572,29 @@ fn id_claims(
     if header.alg != "RS256" || !header.crit.is_empty() || header.b64 == Some(false) {
         return Err(AuthError::InvalidToken);
     }
-    let keys: Jwks = response(agent().get(&store.endpoint(JWKS)).call())?;
-    let candidates: Vec<_> = keys.keys.iter().filter(|k| k.kid == header.kid).collect();
+    let fetch_time = now()?;
+    let cached_keys = store.load_jwks()?.and_then(|cached| {
+        let fresh = fetch_time >= cached.fetched_at
+            && fetch_time.saturating_sub(cached.fetched_at) < JWKS_TTL_SECS;
+        if fresh && cached.keys.iter().any(|k| k.kid == header.kid) {
+            Some(cached.keys)
+        } else {
+            None
+        }
+    });
+    let keys = match cached_keys {
+        Some(keys) => keys,
+        None => {
+            let fetched: Jwks = response(store.agent.get(&store.endpoint(JWKS)).call())?;
+            let cached = CachedJwks {
+                fetched_at: now()?,
+                keys: fetched.keys,
+            };
+            store.save_jwks(&cached)?;
+            cached.keys
+        }
+    };
+    let candidates: Vec<_> = keys.iter().filter(|k| k.kid == header.kid).collect();
     if candidates.len() != 1 {
         return Err(AuthError::InvalidToken);
     }
@@ -598,11 +697,11 @@ fn issued_client(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
-fn summary(saved: &Saved) -> AuthStatus {
+fn summary(saved: &Saved, refresh_active: bool) -> AuthStatus {
     let usable = saved
         .credentials
         .as_ref()
-        .is_some_and(|c| !c.refresh_pending && subscription(&c.scopes).is_ok());
+        .is_some_and(|c| (!c.refresh_pending || refresh_active) && subscription(&c.scopes).is_ok());
     AuthStatus {
         signed_in: usable,
         needs_login: !usable,
@@ -619,12 +718,22 @@ fn summary(saved: &Saved) -> AuthStatus {
     }
 }
 pub fn status(store: &AuthStore) -> Result<AuthStatus> {
-    let _lock = store.lock()?;
-    Ok(summary(&store.load()?))
+    let _lock = store.lock_read()?;
+    let saved = store.load()?;
+    let refresh_active = if saved
+        .credentials
+        .as_ref()
+        .is_some_and(|c| c.refresh_pending)
+    {
+        store.refresh_in_progress()?
+    } else {
+        false
+    };
+    Ok(summary(&saved, refresh_active))
 }
 /// Local logout only. Remote revocation is not confirmed; host/registration survive.
 pub fn logout(store: &AuthStore) -> Result<()> {
-    let _lock = store.lock()?;
+    let _lock = store.lock_write()?;
     let mut saved = store.load()?;
     saved.credentials = None;
     store.save(&saved)
@@ -752,12 +861,15 @@ pub fn login<F>(store: &AuthStore, mode: LoginMode, present: F) -> Result<AuthSt
 where
     F: FnOnce(&str) -> Result<()>,
 {
-    let _lock = store.lock()?;
-    let mut saved = store.load()?;
-    let registered = if mode == LoginMode::Continue {
-        saved.registration.as_ref()
-    } else {
-        None
+    let (host_id, registered) = {
+        let _lock = store.lock_read()?;
+        let saved = store.load()?;
+        let registered = if mode == LoginMode::Continue {
+            saved.registration
+        } else {
+            None
+        };
+        (saved.host_id, registered)
     };
     let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|_| AuthError::Callback)?;
     listener
@@ -777,13 +889,14 @@ where
     ));
     let mut url = url::Url::parse(&store.endpoint(AUTHORIZE)).map_err(|_| AuthError::Network)?;
     let client = registered
+        .as_ref()
         .map(|r| r.client_id.as_str())
         .unwrap_or("dynamic_agent_client");
     {
         let mut q = url.query_pairs_mut();
         for (k, v) in [
             ("client_id", client),
-            ("ext_agent_host_id", saved.host_id.as_str()),
+            ("ext_agent_host_id", host_id.as_str()),
             ("response_type", "code"),
             ("redirect_uri", redirect.as_str()),
             ("scope", SCOPE),
@@ -804,10 +917,10 @@ where
         &listener,
         &redirect,
         &state,
-        registered.map(|r| r.client_id.as_str()),
+        registered.as_ref().map(|r| r.client_id.as_str()),
         store.callback_limit(),
     )?;
-    let reply: TokenResponse = response(agent().post(&store.endpoint(TOKEN)).send_form(&[
+    let reply: TokenResponse = response(store.agent.post(&store.endpoint(TOKEN)).send_form(&[
         ("grant_type", "authorization_code"),
         ("client_id", &client),
         ("code", &code),
@@ -823,17 +936,26 @@ where
         true,
         &reply.access_token,
     )?;
-    if registered.is_some_and(|r| r.subject != claims.sub) {
+    if registered.as_ref().is_some_and(|r| r.subject != claims.sub) {
         return Err(AuthError::InvalidToken);
     }
     let tokens = credentials(reply, nonce, None)?;
+    let _lock = store.lock_write()?;
+    let mut saved = store.load()?;
+    if mode == LoginMode::Continue {
+        if let Some(existing) = &saved.registration {
+            if existing.client_id != client || existing.subject != claims.sub {
+                return Err(AuthError::InvalidToken);
+            }
+        }
+    }
     saved.registration = Some(Registration {
         client_id: client,
         subject: claims.sub,
     });
     saved.credentials = Some(tokens);
     store.save(&saved)?;
-    Ok(summary(&saved))
+    Ok(summary(&saved, false))
 }
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct SubscriptionModel {
@@ -855,7 +977,8 @@ pub fn list_models(store: &AuthStore) -> Result<Vec<SubscriptionModel>> {
     }
     let token = access_token(store)?;
     let catalog: Catalog = response(
-        agent()
+        store
+            .agent
             .get(&store.endpoint("https://api.openai.com/v1/models"))
             .set("Authorization", &format!("Bearer {}", token.as_str()))
             .call(),
@@ -885,33 +1008,54 @@ pub fn list_models(store: &AuthStore) -> Result<Vec<SubscriptionModel>> {
 }
 
 pub fn access_token(store: &AuthStore) -> Result<AccessToken> {
-    let _lock = store.lock()?;
-    let mut saved = store.load()?;
-    let c = saved.credentials.as_mut().ok_or(AuthError::SignedOut)?;
-    subscription(&c.scopes)?;
-    if c.refresh_pending {
-        return Err(AuthError::Reauthorize);
-    }
-    let time = now()?;
-    if c.expires_at > time.saturating_add(60)
-        || (time < c.earliest_refresh_at && time < c.expires_at)
     {
-        return Ok(AccessToken(c.access_token.clone()));
+        let _lock = store.lock_read()?;
+        let saved = store.load()?;
+        let c = saved.credentials.as_ref().ok_or(AuthError::SignedOut)?;
+        subscription(&c.scopes)?;
+        let time = now()?;
+        if !c.refresh_pending
+            && (c.expires_at > time.saturating_add(60)
+                || (time < c.earliest_refresh_at && time < c.expires_at))
+        {
+            return Ok(AccessToken(c.access_token.clone()));
+        }
+        if !c.refresh_pending && time < c.earliest_refresh_at {
+            return Err(AuthError::Reauthorize);
+        }
     }
-    if time < c.earliest_refresh_at {
-        return Err(AuthError::Reauthorize);
-    }
-    // Durably journal BEFORE sending a rotating credential. A crash, ambiguous
-    // network outcome, invalid replacement, or failed final write must never
-    // cause reuse of the previous refresh token. Recovery is explicit login.
-    c.refresh_pending = true;
-    store.save(&saved)?;
-    let c = saved.credentials.as_ref().ok_or(AuthError::SignedOut)?;
-    let registration = saved.registration.as_ref().ok_or(AuthError::Reauthorize)?;
-    let reply: TokenResponse = response(agent().post(&store.endpoint(TOKEN)).send_form(&[
+    // Strict lock order: always acquire refresh.lock before session.lock.
+    let _refresh_lock = store.lock_refresh()?;
+    let (registration, pending_creds) = {
+        let _lock = store.lock_write()?;
+        let mut saved = store.load()?;
+        let c = saved.credentials.as_mut().ok_or(AuthError::SignedOut)?;
+        subscription(&c.scopes)?;
+        if c.refresh_pending {
+            return Err(AuthError::Reauthorize);
+        }
+        let time = now()?;
+        if c.expires_at > time.saturating_add(60)
+            || (time < c.earliest_refresh_at && time < c.expires_at)
+        {
+            return Ok(AccessToken(c.access_token.clone()));
+        }
+        if time < c.earliest_refresh_at {
+            return Err(AuthError::Reauthorize);
+        }
+        let registration = saved.registration.clone().ok_or(AuthError::Reauthorize)?;
+        // Durably journal BEFORE sending a rotating credential. A crash, ambiguous
+        // network outcome, invalid replacement, or failed final write must never
+        // cause reuse of the previous refresh token. Recovery is explicit login.
+        c.refresh_pending = true;
+        let pending_creds = c.clone();
+        store.save(&saved)?;
+        (registration, pending_creds)
+    };
+    let reply: TokenResponse = response(store.agent.post(&store.endpoint(TOKEN)).send_form(&[
         ("grant_type", "refresh_token"),
         ("client_id", &registration.client_id),
-        ("refresh_token", &c.refresh_token),
+        ("refresh_token", &pending_creds.refresh_token),
         ("resource", RESOURCE),
     ]))
     .map_err(|_| AuthError::Reauthorize)?;
@@ -920,7 +1064,7 @@ pub fn access_token(store: &AuthStore) -> Result<AccessToken> {
             store,
             id,
             &registration.client_id,
-            &c.nonce,
+            &pending_creds.nonce,
             false,
             &reply.access_token,
         )?;
@@ -928,7 +1072,33 @@ pub fn access_token(store: &AuthStore) -> Result<AccessToken> {
             return Err(AuthError::InvalidToken);
         }
     }
-    let replacement = credentials(reply, c.nonce.clone(), Some(c))?;
+    let replacement = credentials(reply, pending_creds.nonce.clone(), Some(&pending_creds))?;
+    let _lock = store.lock_write()?;
+    let mut saved = store.load()?;
+    let same_registration = saved.registration.as_ref().is_some_and(|r| {
+        r.client_id == registration.client_id && r.subject == registration.subject
+    });
+    let same_pending = saved
+        .credentials
+        .as_ref()
+        .is_some_and(|c| c.refresh_pending && c.refresh_token == pending_creds.refresh_token);
+    if !same_registration || !same_pending {
+        // A concurrent logout or login replaced the session; do not overwrite it.
+        if let Some(c) = saved.credentials.as_ref() {
+            subscription(&c.scopes)?;
+            if c.refresh_pending {
+                return Err(AuthError::Reauthorize);
+            }
+            let time = now()?;
+            if c.expires_at > time.saturating_add(60)
+                || (time < c.earliest_refresh_at && time < c.expires_at)
+            {
+                return Ok(AccessToken(c.access_token.clone()));
+            }
+            return Err(AuthError::Reauthorize);
+        }
+        return Err(AuthError::SignedOut);
+    }
     let token = AccessToken(replacement.access_token.clone());
     saved.credentials = Some(replacement);
     store.save(&saved)?;

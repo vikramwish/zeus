@@ -31,11 +31,12 @@ fn now() -> u64 {
         .unwrap()
         .as_secs()
 }
-fn sign(claims: Value) -> String {
+fn sign_with_kid(claims: Value, kid: &str) -> String {
     let key = RsaKeyPair::from_pkcs8(&STANDARD.decode(TEST_KEY).unwrap()).unwrap();
+    let header = json!({"alg": "RS256", "kid": kid});
     let input = format!(
         "{}.{}",
-        URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256","kid":"fixture"}"#),
+        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap()),
         URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap())
     );
     let mut sig = vec![0; key.public().modulus_len()];
@@ -48,6 +49,9 @@ fn sign(claims: Value) -> String {
     .unwrap();
     format!("{input}.{}", URL_SAFE_NO_PAD.encode(sig))
 }
+fn sign(claims: Value) -> String {
+    sign_with_kid(claims, "fixture")
+}
 #[derive(Default)]
 struct FixtureState {
     authorize: HashMap<String, String>,
@@ -55,6 +59,10 @@ struct FixtureState {
     fault: String,
     model_auth: String,
     storage_root: Option<std::path::PathBuf>,
+    jwks_requests: usize,
+    kid: String,
+    refresh_delay: Duration,
+    refresh_entered: Option<std::sync::mpsc::Sender<()>>,
 }
 struct Fixture {
     base: String,
@@ -71,166 +79,19 @@ impl Fixture {
         let stop = Arc::new(AtomicBool::new(false));
         let (s, done) = (state.clone(), stop.clone());
         let thread = std::thread::spawn(move || {
+            let mut workers = Vec::new();
             while !done.load(Ordering::Relaxed) {
-                let Ok((mut socket, _)) = listener.accept() else {
+                let Ok((socket, _)) = listener.accept() else {
                     std::thread::sleep(Duration::from_millis(2));
                     continue;
                 };
-                socket.set_nonblocking(false).unwrap();
-                socket
-                    .set_read_timeout(Some(Duration::from_secs(3)))
-                    .unwrap();
-                let mut bytes = Vec::new();
-                let mut byte = [0];
-                while !bytes.ends_with(b"\r\n\r\n") {
-                    if socket.read(&mut byte).unwrap_or(0) == 0 {
-                        break;
-                    }
-                    bytes.push(byte[0]);
-                }
-                let headers = String::from_utf8(bytes).unwrap();
-                if headers.is_empty() {
-                    continue;
-                }
-                let len: usize = headers
-                    .lines()
-                    .find_map(|l| {
-                        l.to_ascii_lowercase()
-                            .strip_prefix("content-length:")
-                            .map(|v| v.trim().parse().unwrap())
-                    })
-                    .unwrap_or(0);
-                let mut body = vec![0; len];
-                socket.read_exact(&mut body).unwrap();
-                let target = headers
-                    .lines()
-                    .next()
-                    .unwrap()
-                    .split_whitespace()
-                    .nth(1)
-                    .unwrap();
-                let url = url::Url::parse(&format!("http://fixture{target}")).unwrap();
-                let mut s = s.lock().unwrap();
-                let mut code = 200;
-                let mut extra = String::new();
-                let body = match url.path() {
-                    "/api/accounts/authorize" => {
-                        s.authorize = url
-                            .query_pairs()
-                            .map(|(k, v)| (k.into_owned(), v.into_owned()))
-                            .collect();
-                        let mut cb = url::Url::parse(&s.authorize["redirect_uri"]).unwrap();
-                        let state = if s.fault == "state" {
-                            "wrong"
-                        } else {
-                            &s.authorize["state"]
-                        };
-                        cb.query_pairs_mut()
-                            .append_pair("state", state)
-                            .append_pair("code", "test-code");
-                        if s.fault == "denied" {
-                            cb.query_pairs_mut().append_pair("error", "access_denied");
-                        }
-                        if s.fault == "duplicate_state" {
-                            cb.query_pairs_mut().append_pair("state", state);
-                        }
-                        if s.authorize["client_id"] == "dynamic_agent_client"
-                            && s.fault != "missing_client"
-                        {
-                            cb.query_pairs_mut()
-                                .append_pair("client_id", "oaiapp_fixture");
-                        }
-                        if s.fault == "changed_client" {
-                            cb.query_pairs_mut()
-                                .append_pair("client_id", "oaiapp_other");
-                        }
-                        code = 302;
-                        extra = format!("Location: {cb}\r\n");
-                        String::new()
-                    }
-                    "/api/accounts/oauth/token" => {
-                        let form: HashMap<String, String> = url::form_urlencoded::parse(&body)
-                            .map(|(k, v)| (k.into_owned(), v.into_owned()))
-                            .collect();
-                        assert_eq!(form["client_id"], "oaiapp_fixture");
-                        assert_eq!(form["resource"], "https://api.openai.com/v1");
-                        let refresh = form["grant_type"] == "refresh_token";
-                        if !refresh {
-                            assert_eq!(form["redirect_uri"], s.authorize["redirect_uri"]);
-                            assert_eq!(
-                                URL_SAFE_NO_PAD
-                                    .encode(Sha256::digest(form["code_verifier"].as_bytes())),
-                                s.authorize["code_challenge"]
-                            );
-                        }
-                        s.grants.push(form);
-                        if s.fault == "write_failure" && refresh {
-                            std::fs::set_permissions(
-                                s.storage_root.as_ref().unwrap().join("auth.json"),
-                                std::fs::Permissions::from_mode(0o644),
-                            )
-                            .unwrap();
-                        }
-                        if s.fault == "disconnect" && refresh {
-                            continue;
-                        }
-                        if s.fault == "refresh_error" && refresh {
-                            code = 400;
-                            json!({"error":"invalid_grant","error_description":"DO-NOT-LEAK"})
-                                .to_string()
-                        } else {
-                            let mut claims = json!({"iss":"https://auth.openai.com", "aud":"oaiapp_fixture", "sub":"subject-a", "exp":now()+3600,"iat":now(),"nonce":s.authorize["nonce"],"email":"private@example.test"});
-                            match s.fault.as_str() {
-                                "nonce" => claims["nonce"] = json!("wrong"),
-                                "expired" => claims["exp"] = json!(now() - 1),
-                                "issuer" => claims["iss"] = json!("https://attacker.invalid"),
-                                "audience" => claims["aud"] = json!("other-client"),
-                                "identity" => claims["sub"] = json!("subject-b"),
-                                _ => (),
-                            }
-                            let mut id = sign(claims);
-                            if s.fault == "signature" {
-                                let at = id.rfind('.').unwrap() + 1;
-                                id.replace_range(
-                                    at..at + 1,
-                                    if &id[at..at + 1] == "A" { "B" } else { "A" },
-                                );
-                            }
-                            let scope = if s.fault == "scope" {
-                                "openid profile email offline_access resource.invoke"
-                            } else {
-                                "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
-                            };
-                            json!({"access_token":if refresh {"access-rotated"} else {"access-initial"},"refresh_token":if refresh {"refresh-rotated"} else {"refresh-initial"},"id_token":id,"token_type":"Bearer","scope":scope,"expires_in":3600,"earliest_refresh_at":now()}).to_string()
-                        }
-                    }
-                    "/.well-known/jwks.json" => {
-                        let n: Vec<u8> = (0..MODULUS.len())
-                            .step_by(2)
-                            .map(|i| u8::from_str_radix(&MODULUS[i..i + 2], 16).unwrap())
-                            .collect();
-                        json!({"keys":[{"kty":"RSA","use":"sig","alg":"RS256","kid":"fixture","n":URL_SAFE_NO_PAD.encode(n),"e":"AQAB"}]}).to_string()
-                    }
-                    "/v1/models" => {
-                        s.model_auth = headers
-                            .lines()
-                            .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
-                            .unwrap_or("")
-                            .to_owned();
-                        match s.fault.as_str() {
-                            "catalog_oversized" => "x".repeat(1024*1024+1),
-                            "catalog_redirect" => { code=302; extra="Location: http://127.0.0.1:1/must-not-follow\r\n".into(); "DO-NOT-LEAK".into() },
-                            "catalog_invalid" => "{\"data\":[]}".into(),
-                            _ => json!({"models":[{"visibility":"list","slug":"fixture-z","display_name":"Fixture Z"},{"visibility":"hidden","slug":"hidden","display_name":"Hidden"},{"visibility":"list","slug":"fixture-a","display_name":"Fixture A"}]}).to_string()
-                        }
-                    }
-                    _ => {
-                        code = 404;
-                        "{}".to_owned()
-                    }
-                };
-                let response = format!("HTTP/1.1 {code} Test\r\nContent-Length: {}\r\nContent-Type: application/json\r\n{extra}Connection: close\r\n\r\n{body}",body.len());
-                let _ = socket.write_all(response.as_bytes());
+                let s = s.clone();
+                workers.push(std::thread::spawn(move || {
+                    Self::handle_connection(socket, s);
+                }));
+            }
+            for worker in workers {
+                let _ = worker.join();
             }
         });
         Self {
@@ -239,6 +100,206 @@ impl Fixture {
             stop,
             thread: Some(thread),
         }
+    }
+    fn handle_connection(mut socket: std::net::TcpStream, state: Arc<Mutex<FixtureState>>) {
+        socket.set_nonblocking(false).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut bytes = Vec::new();
+        let mut byte = [0];
+        while !bytes.ends_with(b"\r\n\r\n") {
+            if socket.read(&mut byte).unwrap_or(0) == 0 {
+                break;
+            }
+            bytes.push(byte[0]);
+        }
+        let headers = String::from_utf8(bytes).unwrap();
+        if headers.is_empty() {
+            return;
+        }
+        let len: usize = headers
+            .lines()
+            .find_map(|l| {
+                l.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .map(|v| v.trim().parse().unwrap())
+            })
+            .unwrap_or(0);
+        let mut body = vec![0; len];
+        socket.read_exact(&mut body).unwrap();
+        let target = headers
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap();
+        let url = url::Url::parse(&format!("http://fixture{target}")).unwrap();
+        let mut pre_sleep_nonce = None;
+        if url.path() == "/api/accounts/oauth/token" {
+            let form: HashMap<String, String> = url::form_urlencoded::parse(&body)
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            if form.get("grant_type").map(String::as_str) == Some("refresh_token") {
+                let (delay, entered, nonce) = {
+                    let mut s = state.lock().unwrap();
+                    (
+                        s.refresh_delay,
+                        s.refresh_entered.take(),
+                        s.authorize.get("nonce").cloned(),
+                    )
+                };
+                pre_sleep_nonce = nonce;
+                if let Some(tx) = entered {
+                    let _ = tx.send(());
+                }
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+            }
+        }
+        let mut s = state.lock().unwrap();
+        let mut code = 200;
+        let mut extra = String::new();
+        let body = match url.path() {
+            "/api/accounts/authorize" => {
+                s.authorize = url
+                    .query_pairs()
+                    .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                    .collect();
+                let mut cb = url::Url::parse(&s.authorize["redirect_uri"]).unwrap();
+                let state = if s.fault == "state" {
+                    "wrong"
+                } else {
+                    &s.authorize["state"]
+                };
+                cb.query_pairs_mut()
+                    .append_pair("state", state)
+                    .append_pair("code", "test-code");
+                if s.fault == "denied" {
+                    cb.query_pairs_mut().append_pair("error", "access_denied");
+                }
+                if s.fault == "duplicate_state" {
+                    cb.query_pairs_mut().append_pair("state", state);
+                }
+                if s.authorize["client_id"] == "dynamic_agent_client" && s.fault != "missing_client"
+                {
+                    cb.query_pairs_mut()
+                        .append_pair("client_id", "oaiapp_fixture");
+                }
+                if s.fault == "changed_client" {
+                    cb.query_pairs_mut()
+                        .append_pair("client_id", "oaiapp_other");
+                }
+                code = 302;
+                extra = format!("Location: {cb}\r\n");
+                String::new()
+            }
+            "/api/accounts/oauth/token" => {
+                let form: HashMap<String, String> = url::form_urlencoded::parse(&body)
+                    .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                    .collect();
+                assert_eq!(form["client_id"], "oaiapp_fixture");
+                assert_eq!(form["resource"], "https://api.openai.com/v1");
+                let refresh = form["grant_type"] == "refresh_token";
+                if !refresh {
+                    assert_eq!(form["redirect_uri"], s.authorize["redirect_uri"]);
+                    assert_eq!(
+                        URL_SAFE_NO_PAD.encode(Sha256::digest(form["code_verifier"].as_bytes())),
+                        s.authorize["code_challenge"]
+                    );
+                }
+                s.grants.push(form);
+                if s.fault == "write_failure" && refresh {
+                    std::fs::set_permissions(
+                        s.storage_root.as_ref().unwrap().join("auth.json"),
+                        std::fs::Permissions::from_mode(0o644),
+                    )
+                    .unwrap();
+                }
+                if s.fault == "disconnect" && refresh {
+                    return;
+                }
+                if s.fault == "refresh_error" && refresh {
+                    code = 400;
+                    json!({"error":"invalid_grant","error_description":"DO-NOT-LEAK"}).to_string()
+                } else {
+                    let nonce = if refresh {
+                        pre_sleep_nonce
+                            .as_deref()
+                            .unwrap_or(s.authorize["nonce"].as_str())
+                    } else {
+                        s.authorize["nonce"].as_str()
+                    };
+                    let mut claims = json!({"iss":"https://auth.openai.com", "aud":"oaiapp_fixture", "sub":"subject-a", "exp":now()+3600,"iat":now(),"nonce":nonce,"email":"private@example.test"});
+                    match s.fault.as_str() {
+                        "nonce" => claims["nonce"] = json!("wrong"),
+                        "expired" => claims["exp"] = json!(now() - 1),
+                        "issuer" => claims["iss"] = json!("https://attacker.invalid"),
+                        "audience" => claims["aud"] = json!("other-client"),
+                        "identity" => claims["sub"] = json!("subject-b"),
+                        _ => (),
+                    }
+                    let kid = if s.kid.is_empty() {
+                        "fixture"
+                    } else {
+                        s.kid.as_str()
+                    };
+                    let mut id = sign_with_kid(claims, kid);
+                    if s.fault == "signature" {
+                        let at = id.rfind('.').unwrap() + 1;
+                        id.replace_range(
+                            at..at + 1,
+                            if &id[at..at + 1] == "A" { "B" } else { "A" },
+                        );
+                    }
+                    let scope = if s.fault == "scope" {
+                        "openid profile email offline_access resource.invoke"
+                    } else {
+                        "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
+                    };
+                    json!({"access_token":if refresh {"access-rotated"} else {"access-initial"},"refresh_token":if refresh {"refresh-rotated"} else {"refresh-initial"},"id_token":id,"token_type":"Bearer","scope":scope,"expires_in":3600,"earliest_refresh_at":now()}).to_string()
+                }
+            }
+            "/.well-known/jwks.json" => {
+                s.jwks_requests += 1;
+                let kid = if s.kid.is_empty() {
+                    "fixture"
+                } else {
+                    s.kid.as_str()
+                };
+                let n: Vec<u8> = (0..MODULUS.len())
+                    .step_by(2)
+                    .map(|i| u8::from_str_radix(&MODULUS[i..i + 2], 16).unwrap())
+                    .collect();
+                json!({"keys":[{"kty":"RSA","use":"sig","alg":"RS256","kid":kid,"n":URL_SAFE_NO_PAD.encode(n),"e":"AQAB"}]}).to_string()
+            }
+            "/v1/models" => {
+                s.model_auth = headers
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                    .unwrap_or("")
+                    .to_owned();
+                match s.fault.as_str() {
+                    "catalog_oversized" => "x".repeat(1024 * 1024 + 1),
+                    "catalog_redirect" => {
+                        code = 302;
+                        extra = "Location: http://127.0.0.1:1/must-not-follow\r\n".into();
+                        "DO-NOT-LEAK".into()
+                    }
+                    "catalog_invalid" => "{\"data\":[]}".into(),
+                    _ => json!({"models":[{"visibility":"list","slug":"fixture-z","display_name":"Fixture Z"},{"visibility":"hidden","slug":"hidden","display_name":"Hidden"},{"visibility":"list","slug":"fixture-a","display_name":"Fixture A"}]}).to_string(),
+                }
+            }
+            _ => {
+                code = 404;
+                "{}".to_owned()
+            }
+        };
+        drop(s);
+        let response = format!("HTTP/1.1 {code} Test\r\nContent-Length: {}\r\nContent-Type: application/json\r\n{extra}Connection: close\r\n\r\n{body}", body.len());
+        let _ = socket.write_all(response.as_bytes());
     }
     fn login(
         &self,
@@ -619,4 +680,364 @@ fn private_store_has_stable_host_and_redacted_signed_out_status() {
     let second: serde_json::Value =
         serde_json::from_slice(&std::fs::read(root.join("auth.json")).unwrap()).unwrap();
     assert_eq!(first["host_id"], second["host_id"]);
+}
+
+fn assert_session_lock_unlocked(root: &std::path::Path) {
+    use std::os::unix::io::AsRawFd;
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(root.join("session.lock"))
+        .unwrap();
+    let rc = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    assert_eq!(
+        rc, 0,
+        "session.lock must not be held across network or callback I/O"
+    );
+}
+
+#[test]
+fn concurrent_status_and_access_token_succeed_during_delayed_login() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap().join("auth");
+    let mock = Fixture::new();
+    let store = AuthStore::for_test(&root, &mock.base, Duration::from_secs(10)).unwrap();
+    mock.login(&store, auth::LoginMode::Continue).unwrap();
+
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let login_handle = scope.spawn(|| {
+            let mut browser = None;
+            let result = auth::login(&store, auth::LoginMode::Continue, |url| {
+                let url = url.to_owned();
+                started_tx.send(()).unwrap();
+                browser = Some(std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(3));
+                    let _ = ureq::AgentBuilder::new()
+                        .try_proxy_from_env(false)
+                        .timeout(Duration::from_secs(5))
+                        .build()
+                        .get(&url)
+                        .call();
+                }));
+                Ok(())
+            });
+            if let Some(browser) = browser {
+                browser.join().unwrap();
+            }
+            result
+        });
+
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+
+        assert_session_lock_unlocked(&root);
+
+        let t0 = std::time::Instant::now();
+        let st = status(&store).unwrap();
+        let status_elapsed = t0.elapsed();
+        assert!(st.signed_in);
+        assert!(!st.needs_login);
+        assert!(
+            status_elapsed < Duration::from_millis(100),
+            "status took {status_elapsed:?} during delayed login"
+        );
+
+        let t1 = std::time::Instant::now();
+        let tok = auth::access_token(&store).unwrap();
+        let token_elapsed = t1.elapsed();
+        assert_eq!(tok.as_str(), "access-initial");
+        assert!(
+            token_elapsed < Duration::from_millis(100),
+            "access_token took {token_elapsed:?} during delayed login"
+        );
+
+        let login_status = login_handle.join().unwrap().unwrap();
+        assert!(login_status.signed_in);
+    });
+}
+
+#[test]
+fn slow_refresh_serializes_concurrent_callers_without_blocking_status() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap().join("auth");
+    let mock = Fixture::new();
+    let store = AuthStore::for_test(&root, &mock.base, Duration::from_secs(10)).unwrap();
+    mock.login(&store, auth::LoginMode::Continue).unwrap();
+    expire(&root);
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    {
+        let mut s = mock.state.lock().unwrap();
+        s.refresh_delay = Duration::from_secs(3);
+        s.refresh_entered = Some(entered_tx);
+    }
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            handles.push(scope.spawn(|| auth::access_token(&store)));
+        }
+
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_session_lock_unlocked(&root);
+
+        let t0 = std::time::Instant::now();
+        let st = status(&store).unwrap();
+        let status_elapsed = t0.elapsed();
+        assert!(
+            st.signed_in,
+            "active refresh must not report signed_in=false"
+        );
+        assert!(
+            !st.needs_login,
+            "active refresh must not report needs_login=true"
+        );
+        assert!(
+            status_elapsed < Duration::from_millis(100),
+            "status took {status_elapsed:?} during slow refresh"
+        );
+
+        for handle in handles {
+            assert_eq!(handle.join().unwrap().unwrap().as_str(), "access-rotated");
+        }
+    });
+
+    let s = mock.state.lock().unwrap();
+    assert_eq!(s.grants.len(), 2, "expected 1 login + 1 refresh grant");
+    assert_eq!(s.grants[1]["grant_type"], "refresh_token");
+}
+
+#[test]
+fn jwks_cache_reuses_keys_and_refreshes_on_rotation_or_expiry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap().join("auth");
+    let mock = Fixture::new();
+    let store = AuthStore::for_test(&root, &mock.base, Duration::from_secs(5)).unwrap();
+
+    // First login fetches JWKS once and populates jwks.json.
+    mock.login(&store, auth::LoginMode::Continue).unwrap();
+    assert_eq!(mock.state.lock().unwrap().jwks_requests, 1);
+
+    let jwks_path = root.join("jwks.json");
+    assert_eq!(
+        std::fs::metadata(&jwks_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let jwks_raw = std::fs::read_to_string(&jwks_path).unwrap();
+    for secret in [
+        "access-initial",
+        "refresh-initial",
+        "private@example.test",
+        "subject-a",
+    ] {
+        assert!(!jwks_raw.contains(secret));
+    }
+
+    // Second ID token validation with the same kid makes zero JWKS requests.
+    expire(&root);
+    assert_eq!(
+        auth::access_token(&store).unwrap().as_str(),
+        "access-rotated"
+    );
+    assert_eq!(mock.state.lock().unwrap().jwks_requests, 1);
+
+    // Rotated kid triggers a cache refresh and succeeds.
+    mock.state.lock().unwrap().kid = "fixture-v2".into();
+    expire(&root);
+    assert_eq!(
+        auth::access_token(&store).unwrap().as_str(),
+        "access-rotated"
+    );
+    assert_eq!(mock.state.lock().unwrap().jwks_requests, 2);
+
+    // Expired TTL triggers a cache refresh and succeeds.
+    let mut cached: Value = serde_json::from_slice(&std::fs::read(&jwks_path).unwrap()).unwrap();
+    cached["fetched_at"] = json!(now().saturating_sub(3601));
+    std::fs::write(&jwks_path, serde_json::to_vec(&cached).unwrap()).unwrap();
+    expire(&root);
+    assert_eq!(
+        auth::access_token(&store).unwrap().as_str(),
+        "access-rotated"
+    );
+    assert_eq!(mock.state.lock().unwrap().jwks_requests, 3);
+
+    // Unsafe permissions on jwks.json are rejected fail-closed.
+    std::fs::set_permissions(&jwks_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    expire(&root);
+    assert_eq!(
+        auth::access_token(&store).unwrap_err(),
+        auth::AuthError::Storage
+    );
+    std::fs::set_permissions(&jwks_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+#[test]
+fn concurrent_logout_or_login_is_not_overwritten_by_inflight_refresh() {
+    // Case 1: Concurrent logout during slow refresh must survive.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap().join("auth");
+        let mock = Fixture::new();
+        let store = AuthStore::for_test(&root, &mock.base, Duration::from_secs(5)).unwrap();
+        mock.login(&store, auth::LoginMode::Continue).unwrap();
+        expire(&root);
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        {
+            let mut s = mock.state.lock().unwrap();
+            s.refresh_delay = Duration::from_millis(400);
+            s.refresh_entered = Some(entered_tx);
+        }
+
+        std::thread::scope(|scope| {
+            let refresh_handle = scope.spawn(|| auth::access_token(&store));
+            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            logout(&store).unwrap();
+            assert_eq!(
+                refresh_handle.join().unwrap().unwrap_err(),
+                auth::AuthError::SignedOut
+            );
+        });
+        assert!(!status(&store).unwrap().signed_in);
+    }
+
+    // Case 2: Concurrent login during slow refresh must not be overwritten.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap().join("auth");
+        let mock = Fixture::new();
+        let store = AuthStore::for_test(&root, &mock.base, Duration::from_secs(5)).unwrap();
+        mock.login(&store, auth::LoginMode::Continue).unwrap();
+        expire(&root);
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        {
+            let mut s = mock.state.lock().unwrap();
+            s.refresh_delay = Duration::from_millis(500);
+            s.refresh_entered = Some(entered_tx);
+        }
+
+        std::thread::scope(|scope| {
+            let refresh_handle = scope.spawn(|| auth::access_token(&store));
+            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            mock.login(&store, auth::LoginMode::Continue).unwrap();
+            let tok = refresh_handle.join().unwrap().unwrap();
+            assert_eq!(tok.as_str(), "access-initial");
+        });
+        let saved: Value =
+            serde_json::from_slice(&std::fs::read(root.join("auth.json")).unwrap()).unwrap();
+        assert_eq!(saved["credentials"]["refresh_token"], "refresh-initial");
+        assert_eq!(saved["credentials"]["refresh_pending"], false);
+    }
+}
+
+#[test]
+fn concurrency_benchmark_measures_latency_and_zero_busy_under_load() {
+    use std::sync::atomic::AtomicUsize;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap().join("auth");
+    let mock = Fixture::new();
+    let store = AuthStore::for_test(&root, &mock.base, Duration::from_secs(10)).unwrap();
+    mock.login(&store, auth::LoginMode::Continue).unwrap();
+    expire(&root);
+
+    let (refresh_tx, refresh_rx) = std::sync::mpsc::channel();
+    {
+        let mut s = mock.state.lock().unwrap();
+        s.refresh_delay = Duration::from_millis(2500);
+        s.refresh_entered = Some(refresh_tx);
+    }
+
+    let busy_count = AtomicUsize::new(0);
+    let status_latencies = Mutex::new(Vec::new());
+    let (login_tx, login_rx) = std::sync::mpsc::channel();
+    let bench_start = std::time::Instant::now();
+
+    std::thread::scope(|scope| {
+        let mut token_handles = Vec::new();
+        for _ in 0..4 {
+            token_handles.push(scope.spawn(|| {
+                let res = auth::access_token(&store);
+                if matches!(res, Err(auth::AuthError::Busy)) {
+                    busy_count.fetch_add(1, Ordering::Relaxed);
+                }
+                res
+            }));
+        }
+
+        refresh_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_session_lock_unlocked(&root);
+
+        let login_handle = scope.spawn(|| {
+            let mut browser = None;
+            let res = auth::login(&store, auth::LoginMode::Continue, |url| {
+                let url = url.to_owned();
+                login_tx.send(()).unwrap();
+                browser = Some(std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(2500));
+                    let _ = ureq::AgentBuilder::new()
+                        .try_proxy_from_env(false)
+                        .timeout(Duration::from_secs(5))
+                        .build()
+                        .get(&url)
+                        .call();
+                }));
+                Ok(())
+            });
+            if let Some(browser) = browser {
+                browser.join().unwrap();
+            }
+            if matches!(res, Err(auth::AuthError::Busy)) {
+                busy_count.fetch_add(1, Ordering::Relaxed);
+            }
+            res
+        });
+
+        login_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_session_lock_unlocked(&root);
+
+        let mut status_handles = Vec::new();
+        for _ in 0..12 {
+            status_handles.push(scope.spawn(|| {
+                let t0 = std::time::Instant::now();
+                let res = status(&store);
+                let elapsed = t0.elapsed();
+                if matches!(res, Err(auth::AuthError::Busy)) {
+                    busy_count.fetch_add(1, Ordering::Relaxed);
+                }
+                status_latencies.lock().unwrap().push(elapsed);
+                res
+            }));
+        }
+
+        for h in status_handles {
+            let st = h.join().unwrap().unwrap();
+            assert!(st.signed_in);
+            assert!(!st.needs_login);
+        }
+        for h in token_handles {
+            let tok = h.join().unwrap().unwrap();
+            assert!(
+                tok.as_str() == "access-rotated" || tok.as_str() == "access-initial",
+                "unexpected token: {}",
+                tok.as_str()
+            );
+        }
+        assert!(login_handle.join().unwrap().unwrap().signed_in);
+    });
+
+    let total_elapsed = bench_start.elapsed();
+    let latencies = status_latencies.into_inner().unwrap();
+    let max_status = latencies.iter().copied().max().unwrap_or_default();
+    let busy = busy_count.load(Ordering::Relaxed);
+    eprintln!(
+        "concurrency_benchmark: total={total_elapsed:?}, max_status={max_status:?}, busy_errors={busy}"
+    );
+    assert_eq!(busy, 0, "expected zero AuthError::Busy failures under load");
+    assert!(
+        max_status < Duration::from_millis(100),
+        "expected all status calls under 100ms, got max {max_status:?}"
+    );
 }
