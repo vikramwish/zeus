@@ -1,5 +1,8 @@
 //! Read-only views over the runtime's existing durable artifacts; not transcript resume.
+use serde::de::{DeserializeOwned, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -69,7 +72,123 @@ fn open_artifact(path: &Path) -> Result<Option<File>, String> {
     Ok(Some(file))
 }
 
-fn artifact(path: &Path, first_line: bool, budget: &mut usize) -> Result<Option<Value>, String> {
+#[derive(Default)]
+struct StartDataSummary {
+    task: Option<Value>,
+    source: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum StartDataField {
+    Task,
+    Source,
+    #[serde(other)]
+    Ignore,
+}
+
+impl<'de> Deserialize<'de> for StartDataSummary {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct StartDataVisitor;
+
+        impl<'de> Visitor<'de> for StartDataVisitor {
+            type Value = StartDataSummary;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+
+            fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
+                Ok(StartDataSummary::default())
+            }
+
+            fn visit_i64<E>(self, _v: i64) -> Result<Self::Value, E> {
+                Ok(StartDataSummary::default())
+            }
+
+            fn visit_u64<E>(self, _v: u64) -> Result<Self::Value, E> {
+                Ok(StartDataSummary::default())
+            }
+
+            fn visit_f64<E>(self, _v: f64) -> Result<Self::Value, E> {
+                Ok(StartDataSummary::default())
+            }
+
+            fn visit_str<E>(self, _v: &str) -> Result<Self::Value, E> {
+                Ok(StartDataSummary::default())
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(StartDataSummary::default())
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(StartDataSummary::default())
+            }
+
+            fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                deserializer.deserialize_any(self)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(StartDataSummary::default())
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut summary = StartDataSummary::default();
+                while let Some(key) = map.next_key::<StartDataField>()? {
+                    match key {
+                        StartDataField::Task => summary.task = Some(map.next_value()?),
+                        StartDataField::Source => summary.source = Some(map.next_value()?),
+                        StartDataField::Ignore => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(summary)
+            }
+        }
+
+        deserializer.deserialize_any(StartDataVisitor)
+    }
+}
+
+#[derive(Deserialize)]
+struct StartEventSummary {
+    kind: Option<Value>,
+    #[serde(default)]
+    data: StartDataSummary,
+}
+
+#[derive(Deserialize)]
+struct ReportSummary {
+    status: Option<Value>,
+    summary: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct ErrorSummary {
+    status: Option<Value>,
+}
+
+fn read_artifact_bytes(
+    path: &Path,
+    first_line: bool,
+    budget: &mut usize,
+) -> Result<Option<Vec<u8>>, String> {
     let Some(file) = open_artifact(path)? else {
         return Ok(None);
     };
@@ -93,12 +212,77 @@ fn artifact(path: &Path, first_line: bool, budget: &mut usize) -> Result<Option<
     if first_line && bytes.is_empty() {
         return Ok(None);
     }
+    Ok(Some(bytes))
+}
+
+fn artifact(path: &Path, first_line: bool, budget: &mut usize) -> Result<Option<Value>, String> {
+    let Some(bytes) = read_artifact_bytes(path, first_line, budget)? else {
+        return Ok(None);
+    };
     let value: Value = serde_json::from_slice(&bytes)
         .map_err(|e| format!("{}: invalid JSON: {e}", path.display()))?;
     if !value.is_object() {
         return Err(format!("{}: expected JSON object", path.display()));
     }
     Ok(Some(value))
+}
+
+fn artifact_typed<T: DeserializeOwned>(
+    path: &Path,
+    first_line: bool,
+    budget: &mut usize,
+) -> Result<Option<T>, String> {
+    let Some(bytes) = read_artifact_bytes(path, first_line, budget)? else {
+        return Ok(None);
+    };
+    if bytes
+        .iter()
+        .find(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        != Some(&b'{')
+    {
+        serde_json::from_slice::<IgnoredAny>(&bytes)
+            .map_err(|e| format!("{}: invalid JSON: {e}", path.display()))?;
+        return Err(format!("{}: expected JSON object", path.display()));
+    }
+    let value: T = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("{}: invalid JSON: {e}", path.display()))?;
+    Ok(Some(value))
+}
+
+fn read_run_summary(state: &Path, id: &str, budget: &mut usize) -> Result<Value, String> {
+    let path = run_path(state, id)?;
+    let start: Option<StartEventSummary> =
+        artifact_typed(&path.join("events.jsonl"), true, budget)?;
+    if start
+        .as_ref()
+        .is_some_and(|v| v.kind.as_ref().and_then(Value::as_str) != Some("start"))
+    {
+        return Err("first audit event is not start".into());
+    }
+    let report: Option<ReportSummary> = artifact_typed(&path.join("report.json"), false, budget)?;
+    let error: Option<ErrorSummary> = artifact_typed(&path.join("error.json"), false, budget)?;
+    let status = error
+        .as_ref()
+        .map(|e| {
+            e.status
+                .as_ref()
+                .and_then(Value::as_str)
+                .unwrap_or("infrastructure_error")
+        })
+        .or_else(|| {
+            report
+                .as_ref()
+                .and_then(|r| r.status.as_ref().and_then(Value::as_str))
+        })
+        .unwrap_or("incomplete");
+    Ok(json!({
+        "id": id,
+        "run_dir": path,
+        "status": status,
+        "task": start.as_ref().and_then(|s| s.data.task.as_ref()),
+        "source": start.as_ref().and_then(|s| s.data.source.as_ref()),
+        "summary": report.as_ref().and_then(|r| r.summary.as_ref()),
+    }))
 }
 
 fn read_run(state: &Path, id: &str, budget: &mut usize) -> Result<Value, String> {
@@ -155,12 +339,7 @@ pub fn list(state: &Path, query: Option<&str>) -> Result<Value, String> {
     let mut sessions = Vec::new();
     let query = query.map(str::to_lowercase);
     for id in ids {
-        let mut value = read_run(state, &id, &mut budget)?;
-        if let Some(object) = value.as_object_mut() {
-            for key in ["start", "report", "error", "learning"] {
-                object.remove(key);
-            }
-        }
+        let value = read_run_summary(state, &id, &mut budget)?;
         if query.as_ref().is_none_or(|q| {
             ["id", "task", "summary", "status"].iter().any(|key| {
                 value[key]
