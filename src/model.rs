@@ -105,7 +105,7 @@ fn backoff(attempt: usize) -> std::time::Duration {
 /// `error.type` and `error.message` (or a plain `error` string) from a JSON
 /// body, with URLs and token-like strings scrubbed. Raw bodies are never
 /// surfaced, since proxies and providers may echo credentials or signed URLs.
-fn error_detail(response: ureq::Response) -> Option<String> {
+fn error_detail(response: ureq::Response, api_key: Option<&str>) -> Option<String> {
     use std::io::Read;
     let mut bytes = Vec::new();
     response
@@ -116,13 +116,13 @@ fn error_detail(response: ureq::Response) -> Option<String> {
     let body: Value = serde_json::from_slice(&bytes).ok()?;
     let error = body.get("error")?;
     let fields: Vec<String> = match error {
-        Value::String(s) => vec![scrub(s)],
+        Value::String(s) => vec![scrub(s, api_key)],
         Value::Object(map) => ["code", "type", "message"]
             .iter()
             .filter_map(|k| {
                 map.get(*k)
                     .and_then(Value::as_str)
-                    .map(|v| format!("{k}={}", scrub(v)))
+                    .map(|v| format!("{k}={}", scrub(v, api_key)))
             })
             .collect(),
         _ => return None,
@@ -131,25 +131,193 @@ fn error_detail(response: ureq::Response) -> Option<String> {
     (!detail.is_empty()).then(|| detail.chars().take(512).collect())
 }
 
-fn scrub(text: &str) -> String {
-    text.split_whitespace()
-        .map(|word| {
-            if word.contains("://") {
-                "[url]"
-            } else if word.len() >= 20
-                && word.bytes().any(|b| b.is_ascii_digit())
-                && word.bytes().any(|b| b.is_ascii_alphabetic())
-                && word
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-            {
-                "[redacted]"
+fn scrub(text: &str, api_key: Option<&str>) -> String {
+    let input: std::borrow::Cow<'_, str> = if let Some(key) = api_key {
+        let mut current = text.to_string();
+        if !key.is_empty() {
+            current = current.replace(key, "[redacted]");
+        }
+        let trimmed = key.trim();
+        if !trimmed.is_empty() && trimmed != key {
+            current = current.replace(trimmed, "[redacted]");
+        }
+        std::borrow::Cow::Owned(current)
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
+
+    let mut out = Vec::new();
+    let mut after_bearer = false;
+    for word in input.split_whitespace() {
+        out.push(scrub_word(word, &mut after_bearer));
+    }
+    out.join(" ")
+}
+
+fn scrub_word(word: &str, after_bearer: &mut bool) -> String {
+    let mut result = String::with_capacity(word.len());
+    let mut rest = word;
+    while let Some(sep) = rest.find("://") {
+        let bytes = rest.as_bytes();
+        let mut url_start = sep;
+        while url_start > 0 {
+            let b = bytes[url_start - 1];
+            if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.') {
+                url_start -= 1;
             } else {
-                word
+                break;
             }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+        }
+        let mut url_end = sep + 3;
+        while url_end < bytes.len() {
+            let b = bytes[url_end];
+            if matches!(
+                b,
+                b'\'' | b'"' | b'<' | b'>' | b'(' | b')' | b'[' | b']' | b'{' | b'}'
+            ) {
+                break;
+            }
+            url_end += 1;
+        }
+        while url_end > sep + 3 && matches!(bytes[url_end - 1], b',' | b';' | b'.' | b':') {
+            url_end -= 1;
+        }
+        scrub_non_url_segment(&rest[..url_start], &mut result, after_bearer);
+        result.push_str("[url]");
+        *after_bearer = false;
+        rest = &rest[url_end..];
+    }
+    scrub_non_url_segment(rest, &mut result, after_bearer);
+    result
+}
+
+fn is_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'+' | b'-')
+}
+
+fn scrub_non_url_segment(segment: &str, out: &mut String, after_bearer: &mut bool) {
+    let bytes = segment.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !is_token_byte(bytes[i]) {
+            let ch = segment[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && is_token_byte(bytes[i]) {
+            i += 1;
+        }
+        // Include trailing base64 '=' / '==' padding when followed by a delimiter or end,
+        // while keeping key=value '=' as a delimiter.
+        let mut eq_end = i;
+        while eq_end < bytes.len() && bytes[eq_end] == b'=' {
+            eq_end += 1;
+        }
+        if eq_end > i && eq_end - i <= 2 && (eq_end == bytes.len() || !is_token_byte(bytes[eq_end]))
+        {
+            i = eq_end;
+        }
+        // Preserve trailing sentence punctuation '.' outside the token span.
+        let mut span_end = i;
+        while span_end > start && bytes[span_end - 1] == b'.' {
+            span_end -= 1;
+        }
+        if span_end == start {
+            out.push_str(&segment[start..i]);
+            continue;
+        }
+        let span = &segment[start..span_end];
+        let trailing_dots = &segment[span_end..i];
+        let redact = is_secret_token(span) || (*after_bearer && is_bearer_secret(span));
+        if redact {
+            out.push_str("[redacted]");
+            *after_bearer = false;
+        } else {
+            out.push_str(span);
+            *after_bearer = span.eq_ignore_ascii_case("bearer") && trailing_dots.is_empty();
+        }
+        out.push_str(trailing_dots);
+    }
+}
+
+fn is_bearer_secret(span: &str) -> bool {
+    span.len() >= 6
+        && (span.len() >= 16
+            || span.bytes().any(|b| {
+                b.is_ascii_digit()
+                    || b.is_ascii_uppercase()
+                    || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'=')
+            }))
+}
+
+fn is_secret_token(span: &str) -> bool {
+    // Known credential prefixes.
+    const SHORT_PREFIXES: &[&str] = &[
+        "sk-", "sk_", "pk-", "pk_", "rk-", "rk_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "eyJ",
+        "AIza", "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-",
+    ];
+    if SHORT_PREFIXES
+        .iter()
+        .any(|prefix| span.starts_with(prefix) && span.len() >= prefix.len() + 3)
+    {
+        return true;
+    }
+    const MEDIUM_PREFIXES: &[&str] = &["github_pat_", "hf_", "glpat-", "npm_", "whsec_"];
+    if MEDIUM_PREFIXES
+        .iter()
+        .any(|prefix| span.starts_with(prefix) && span.len() >= prefix.len() + 6)
+    {
+        return true;
+    }
+    if (span.starts_with("AKIA") || span.starts_with("ASIA"))
+        && span.len() >= 16
+        && span
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    {
+        return true;
+    }
+
+    let has_digit = span.bytes().any(|b| b.is_ascii_digit());
+    let has_alpha = span.bytes().any(|b| b.is_ascii_alphabetic());
+    let has_upper = span.bytes().any(|b| b.is_ascii_uppercase());
+    let has_lower = span.bytes().any(|b| b.is_ascii_lowercase());
+    let has_b64_punct = span.contains('+') || span.ends_with('=');
+
+    // Base64-like tokens with '+' or trailing '=' padding.
+    if span.len() >= 16 && has_alpha && has_b64_punct {
+        return true;
+    }
+
+    // Preserve lowercase API paths like `/v1/chat/completions`.
+    if span.starts_with('/') && !has_b64_punct && !has_upper {
+        return false;
+    }
+
+    if span.len() >= 20 {
+        // Classic mixed alphanumeric tokens (including URL-safe base64 and JWTs).
+        if has_digit && has_alpha {
+            return true;
+        }
+        // Uninterrupted all-alphabetic keys (lowercase, uppercase, or mixed-case).
+        if span.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return true;
+        }
+        // Mixed-case token spans with separators (e.g., base64 with '/' or hyphenated keys).
+        if has_upper
+            && has_lower
+            && span
+                .bytes()
+                .any(|b| matches!(b, b'-' | b'_' | b'.' | b'/' | b'+'))
+        {
+            return true;
+        }
+    }
+
+    // Long pure hex or numeric secrets (e.g., 32+ char hex keys).
+    span.len() >= 32 && span.bytes().all(|b| b.is_ascii_hexdigit())
 }
 impl ChatClient {
     pub fn new(endpoint: &str, model: &str, api_key: Option<String>) -> Result<Self, String> {
@@ -313,6 +481,7 @@ impl ChatClient {
         let budget = self.request_budget.clone();
         let (retries, timeout_seconds) = (self.retries, self.timeout_seconds);
         let recover_truncation = self.recover_truncation;
+        let api_key = self.api_key.clone();
         interruptible(move || {
             let mut attempt = 0;
             loop {
@@ -336,7 +505,13 @@ impl ChatClient {
                         }
                     }
                 }
-                let failure = match exchange(request.clone(), &body, protocol, timeout_seconds) {
+                let failure = match exchange(
+                    request.clone(),
+                    &body,
+                    protocol,
+                    timeout_seconds,
+                    api_key.as_deref(),
+                ) {
                     Ok(message)
                         if !recover_truncation
                             && message.get(TRUNCATED) == Some(&Value::Bool(true)) =>
@@ -396,6 +571,7 @@ fn exchange(
     body: &[u8],
     protocol: Protocol,
     timeout_seconds: u64,
+    api_key: Option<&str>,
 ) -> Result<Value, Failure> {
     let response = request
         .set("Content-Type", "application/json")
@@ -410,7 +586,7 @@ fn exchange(
                         .map(|d| d.min(RETRY_AFTER_CAP))
                         .unwrap_or_else(|| backoff(1))
                 });
-                let message = match error_detail(response) {
+                let message = match error_detail(response, api_key) {
                     Some(detail) => format!("model request failed: HTTP {status}: {detail}"),
                     None => format!("model request failed: HTTP {status}"),
                 };
@@ -446,7 +622,7 @@ fn exchange(
                         error.kind(),
                         error
                             .message()
-                            .map(|m| format!(": {m}"))
+                            .map(|m| format!(": {}", scrub(m, api_key)))
                             .unwrap_or_default()
                     ),
                     retry_after: transient.then(|| backoff(1)),
@@ -937,5 +1113,89 @@ fn responses_stream(reader: impl std::io::Read) -> Result<Value, String> {
         {
             return Err("invalid Responses stream framing".into());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrub_redacts_quoted_prefixed_jwt_and_base64_credentials() {
+        let input = "Invalid API key 'sk-marker-0123456789abcdef0123456789' token=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.sig1234567890, (AbCdEfGhIjKlMnOpQrSt+UvWx/Yz0123=)";
+        let scrubbed = scrub(input, None);
+        assert_eq!(
+            scrubbed,
+            "Invalid API key '[redacted]' token=[redacted], ([redacted])"
+        );
+    }
+
+    #[test]
+    fn scrub_redacts_known_prefixes_and_bearer_tokens() {
+        let input = concat!(
+            "keys: \"pk-live123456\", ghp_abcdefghijklmnop1234, ",
+            "AIzaSyD1234567890abcdef, Authorization: Bearer my-secret-token-99"
+        );
+        let scrubbed = scrub(input, None);
+        assert_eq!(
+            scrubbed,
+            "keys: \"[redacted]\", [redacted], [redacted], Authorization: Bearer [redacted]"
+        );
+        assert_eq!(scrub("Missing Bearer token", None), "Missing Bearer token");
+        assert_eq!(
+            scrub("Bearer authentication required", None),
+            "Bearer authentication required"
+        );
+    }
+
+    #[test]
+    fn scrub_redacts_all_alphabetic_and_base64_without_digits() {
+        let alpha_lower = "abcdefghijklmnopqrstuvwxyz";
+        let alpha_mixed = "AbCdEfGhIjKlMnOpQrStUvWx";
+        let b64_no_digits = "AbCdEfGhIjKlMnOpQrSt+UvWx/YzAbCd=";
+        let input = format!("bad '{alpha_lower}' ({alpha_mixed}) [{b64_no_digits}]");
+        let scrubbed = scrub(&input, None);
+        assert_eq!(scrubbed, "bad '[redacted]' ([redacted]) [[redacted]]");
+    }
+
+    #[test]
+    fn scrub_strips_exact_and_trimmed_api_key() {
+        let key = "my-local-dev-key";
+        let input = format!("Rejected credential '{key}' in header");
+        let scrubbed = scrub(&input, Some(key));
+        assert_eq!(scrubbed, "Rejected credential '[redacted]' in header");
+
+        let padded = "  shortkey  ";
+        let scrubbed_padded = scrub("echo shortkey here", Some(padded));
+        assert_eq!(scrubbed_padded, "echo [redacted] here");
+    }
+
+    #[test]
+    fn scrub_redacts_wrapped_urls() {
+        let input = concat!(
+            "See 'https://api.example.com/v1?key=secret' ",
+            "<https://foo.bar/a> (http://127.0.0.1:8080/x) ",
+            "url=https://example.org/path."
+        );
+        let scrubbed = scrub(input, None);
+        assert_eq!(scrubbed, "See '[url]' <[url]> ([url]) url=[url].");
+    }
+
+    #[test]
+    fn scrub_preserves_error_codes_context_overflow_and_utf8() {
+        let overflow = "code=context_length_exceeded type=invalid_request_error message=This model's maximum context length is 8192 tokens";
+        assert_eq!(scrub(overflow, None), overflow);
+        assert_eq!(scrub("authentication_error", None), "authentication_error");
+        assert_eq!(
+            scrub("model_context_window_exceeded", None),
+            "model_context_window_exceeded"
+        );
+        assert_eq!(
+            scrub("POST /v1/chat/completions", None),
+            "POST /v1/chat/completions"
+        );
+
+        let utf8 = "Erreur ‘sk-marker-0123456789abcdef0123456789’ — résumé 日本語";
+        assert_eq!(scrub(utf8, None), "Erreur ‘[redacted]’ — résumé 日本語");
     }
 }
