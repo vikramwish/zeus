@@ -1,5 +1,5 @@
 use crate::{
-    agent::{self, ToolHost},
+    agent::{self, AgentResult, ToolHost},
     config::Job,
     evidence::{self, Finding},
     mcp::{McpClient, McpConfig},
@@ -9,6 +9,7 @@ use crate::{
     process,
     workspace::Workspace,
 };
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -85,6 +86,21 @@ fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
+}
+#[derive(Serialize)]
+struct WorkerSummary {
+    text: String,
+    tool_calls: usize,
+    message_count: usize,
+}
+impl From<AgentResult> for WorkerSummary {
+    fn from(result: AgentResult) -> Self {
+        Self {
+            text: result.text,
+            tool_calls: result.tool_calls,
+            message_count: result.messages.len(),
+        }
+    }
 }
 struct Audit {
     file: Mutex<File>,
@@ -1062,12 +1078,20 @@ fn run_agents(
         // failure, and joins every admitted worker before returning task-order results.
         let workers = agent::run_tasks(workers.len(), 3, |index| {
             let (host, prompt) = &workers[index];
-            let outcome = agent::run(client, host, SYSTEM, prompt, job.max_turns.min(8));
+            let outcome = agent::run(client, host, SYSTEM, prompt, job.max_turns.min(8))
+                .map(WorkerSummary::from);
             // Retain successful siblings as well as errors before propagating a
             // failed run. Candidate edits and tool events remain durable too.
+            let audit_result = outcome.as_ref().map(|summary| {
+                json!({
+                    "tool_calls": summary.tool_calls,
+                    "text_bytes": summary.text.len(),
+                    "message_count": summary.message_count,
+                })
+            });
             shared.audit.record(
                 "worker_outcome",
-                json!({"index":index,"write_paths":host.authority.paths(),"result":outcome}),
+                json!({"index":index,"write_paths":host.authority.paths(),"result":audit_result}),
             )?;
             outcome
         })?;
