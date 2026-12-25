@@ -19,7 +19,118 @@ pub(crate) fn validate_model_timeout(seconds: u64) -> Result<(), String> {
     Ok(())
 }
 
-// Serialize before translating/cloning a transcript, and cap the wire request too.
+const FALSE_VALUE: Value = Value::Bool(false);
+
+#[derive(serde::Serialize)]
+struct ChatCompletionsRequest<'a> {
+    model: &'a str,
+    messages: &'a [Value],
+    stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<&'a [Value]>,
+}
+
+#[derive(serde::Serialize)]
+struct ResponsesRequest<'a> {
+    model: &'a str,
+    input: &'a [ResponsesInputItem<'a>],
+    stream: bool,
+    store: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<&'a [ResponsesTool<'a>]>,
+}
+
+#[derive(serde::Serialize)]
+struct AnthropicRequest<'a> {
+    model: &'a str,
+    messages: &'a [AnthropicTurn<'a>],
+    max_tokens: u32,
+    stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    system: Option<&'a [AnthropicTextBlock<'a>]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<&'a [AnthropicTool<'a>]>,
+}
+
+#[derive(serde::Serialize)]
+struct ResponsesTool<'a> {
+    r#type: &'static str,
+    name: &'a str,
+    parameters: &'a Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<&'a Value>,
+    strict: &'a Value,
+}
+
+#[derive(serde::Serialize)]
+struct AnthropicTool<'a> {
+    name: &'a str,
+    input_schema: &'a Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<&'a Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    strict: Option<&'a Value>,
+}
+
+pub(crate) struct PreparedTools<'a>(PreparedToolsKind<'a>);
+
+enum PreparedToolsKind<'a> {
+    ChatCompletions(&'a [Value]),
+    Responses(Vec<ResponsesTool<'a>>),
+    Anthropic(Vec<AnthropicTool<'a>>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ValidatedEntry {
+    Unvalidated,
+    ValidatedNonTool,
+    ValidatedTool,
+}
+
+/// Per-run validation state for append-only transcripts in `agent::run`.
+/// Tracks which historical indices have already passed replay validation and
+/// allows resetting `"tool"` entries when compaction mutates them in place.
+pub(crate) struct RequestSession {
+    validated: Vec<ValidatedEntry>,
+}
+
+impl RequestSession {
+    pub(crate) fn new() -> Self {
+        Self {
+            validated: Vec::new(),
+        }
+    }
+
+    pub(crate) fn invalidate_tool_results(&mut self) {
+        for entry in &mut self.validated {
+            if *entry == ValidatedEntry::ValidatedTool {
+                *entry = ValidatedEntry::Unvalidated;
+            }
+        }
+    }
+
+    fn is_validated(&self, index: usize) -> bool {
+        self.validated
+            .get(index)
+            .is_some_and(|entry| *entry != ValidatedEntry::Unvalidated)
+    }
+
+    fn mark_validated(&mut self, messages: &[Value]) {
+        self.validated
+            .resize(messages.len(), ValidatedEntry::Unvalidated);
+        for (entry, message) in self.validated.iter_mut().zip(messages.iter()) {
+            if *entry == ValidatedEntry::Unvalidated {
+                *entry = if message.get("role").and_then(Value::as_str) == Some("tool") {
+                    ValidatedEntry::ValidatedTool
+                } else {
+                    ValidatedEntry::ValidatedNonTool
+                };
+            }
+        }
+    }
+}
+
+// Cap the wire request during single-pass serialization before any network call.
 struct RequestBuffer(Vec<u8>);
 impl std::io::Write for RequestBuffer {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -262,23 +373,78 @@ impl ChatClient {
         )));
         Ok(self)
     }
+    pub(crate) fn prepare_tools<'a>(
+        &self,
+        tools: &'a [Value],
+    ) -> Result<PreparedTools<'a>, String> {
+        translate_tools(tools, self.protocol)
+    }
     pub fn complete(&self, messages: &[Value], tools: &[Value]) -> Result<Value, String> {
-        #[derive(serde::Serialize)]
-        struct ChatCompletionsRequest<'a> {
-            model: &'a str,
-            messages: &'a [Value],
-            stream: bool,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            tools: Option<&'a [Value]>,
+        let prepared = self.prepare_tools(tools)?;
+        self.complete_inner(messages, &prepared, None)
+    }
+    pub(crate) fn complete_prepared(
+        &self,
+        messages: &[Value],
+        tools: &PreparedTools<'_>,
+        session: &mut RequestSession,
+    ) -> Result<Value, String> {
+        self.complete_inner(messages, tools, Some(session))
+    }
+    fn serialize_request(
+        &self,
+        messages: &[Value],
+        tools: &PreparedTools<'_>,
+        mut session: Option<&mut RequestSession>,
+    ) -> Result<Vec<u8>, String> {
+        if let Some(session) = session.as_deref_mut() {
+            if messages.len() < session.validated.len() {
+                session.validated.clear();
+            }
         }
-
-        // Bound the original transcript before creating provider-specific copies.
-        if crate::output::json_len_within(&(messages, tools), 4 * 1024 * 1024)
-            .map_err(|_| "model request exceeds 4 MiB limit".to_string())?
-            .is_none()
-        {
-            return Err("model request exceeds 4 MiB limit".into());
+        let body = match (self.protocol, &tools.0) {
+            (Protocol::ChatCompletions, PreparedToolsKind::ChatCompletions(tools)) => {
+                bounded_json(&ChatCompletionsRequest {
+                    model: &self.model,
+                    messages,
+                    stream: false,
+                    tools: (!tools.is_empty()).then_some(*tools),
+                })?
+            }
+            (Protocol::Responses, PreparedToolsKind::Responses(tools)) => {
+                let input = responses_input(messages, session.as_deref())?;
+                bounded_json(&ResponsesRequest {
+                    model: &self.model,
+                    input: &input,
+                    stream: true,
+                    store: false,
+                    tools: (!tools.is_empty()).then_some(tools.as_slice()),
+                })?
+            }
+            (Protocol::Anthropic, PreparedToolsKind::Anthropic(tools)) => {
+                let (system, turns) = anthropic_input(messages, session.as_deref())?;
+                bounded_json(&AnthropicRequest {
+                    model: &self.model,
+                    messages: &turns,
+                    max_tokens: self.max_output_tokens,
+                    stream: false,
+                    system: (!system.is_empty()).then_some(system.as_slice()),
+                    tools: (!tools.is_empty()).then_some(tools.as_slice()),
+                })?
+            }
+            _ => return Err("prepared tools do not match client protocol".into()),
+        };
+        if let Some(session) = session {
+            session.mark_validated(messages);
         }
+        Ok(body)
+    }
+    fn complete_inner(
+        &self,
+        messages: &[Value],
+        tools: &PreparedTools<'_>,
+        session: Option<&mut RequestSession>,
+    ) -> Result<Value, String> {
         let mut request = self.agent.post(&self.endpoint);
         if let Some(key) = &self.api_key {
             request = match self.protocol {
@@ -286,29 +452,10 @@ impl ChatClient {
                 _ => request.set("Authorization", &format!("Bearer {key}")),
             };
         }
-        let body = if self.protocol == Protocol::ChatCompletions {
-            bounded_json(&ChatCompletionsRequest {
-                model: &self.model,
-                messages,
-                stream: false,
-                tools: (!tools.is_empty()).then_some(tools),
-            })?
-        } else {
-            let mut payload = match self.protocol {
-                Protocol::ChatCompletions => unreachable!(),
-                Protocol::Responses => {
-                    json!({"model":self.model,"input":responses_input(messages)?,"stream":true,"store":false})
-                }
-                Protocol::Anthropic => {
-                    request = request.set("anthropic-version", "2023-06-01");
-                    anthropic_input(&self.model, messages, self.max_output_tokens)?
-                }
-            };
-            if !tools.is_empty() {
-                payload["tools"] = json!(translate_tools(tools, self.protocol)?);
-            }
-            bounded_json(&payload)?
-        };
+        if self.protocol == Protocol::Anthropic {
+            request = request.set("anthropic-version", "2023-06-01");
+        }
+        let body = self.serialize_request(messages, tools, session)?;
         let protocol = self.protocol;
         let budget = self.request_budget.clone();
         let (retries, timeout_seconds) = (self.retries, self.timeout_seconds);
@@ -561,87 +708,264 @@ fn chat_message_inner(mut body: Value) -> Result<Value, String> {
         .ok_or_else(|| "missing assistant message".into())
 }
 
-fn anthropic_input(model: &str, messages: &[Value], max_tokens: u32) -> Result<Value, String> {
+#[derive(serde::Serialize)]
+struct AnthropicTextBlock<'a> {
+    r#type: &'static str,
+    text: &'a str,
+}
+
+#[derive(serde::Serialize)]
+struct AnthropicTurn<'a> {
+    role: &'static str,
+    content: Vec<AnthropicBlock<'a>>,
+}
+
+enum AnthropicToolInput<'a> {
+    Borrowed(&'a Value),
+    Owned(Value),
+}
+impl serde::Serialize for AnthropicToolInput<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Borrowed(v) => v.serialize(serializer),
+            Self::Owned(v) => v.serialize(serializer),
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum AnthropicBlock<'a> {
+    Text {
+        text: &'a str,
+    },
+    ToolUse {
+        id: &'a str,
+        name: &'a str,
+        input: AnthropicToolInput<'a>,
+    },
+    ToolResult {
+        tool_use_id: &'a str,
+        content: &'a str,
+    },
+}
+
+struct MatchBytes<'a> {
+    expected: &'a [u8],
+    pos: usize,
+}
+impl std::io::Write for MatchBytes<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let end = self.pos.saturating_add(buf.len());
+        if end > self.expected.len() || &self.expected[self.pos..end] != buf {
+            return Err(std::io::Error::other("mismatch"));
+        }
+        self.pos = end;
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_matches_str(value: &Value, expected: &str) -> bool {
+    let mut matcher = MatchBytes {
+        expected: expected.as_bytes(),
+        pos: 0,
+    };
+    serde_json::to_writer(&mut matcher, value).is_ok() && matcher.pos == matcher.expected.len()
+}
+
+fn tool_call_matches(
+    call: &Value,
+    expected_id: &str,
+    expected_name: &str,
+    args_matches: impl FnOnce(&str) -> bool,
+) -> bool {
+    let Some(obj) = call.as_object() else {
+        return false;
+    };
+    if obj.len() != 3
+        || obj.get("type").and_then(Value::as_str) != Some("function")
+        || obj.get("id").and_then(Value::as_str) != Some(expected_id)
+    {
+        return false;
+    }
+    let Some(func) = obj.get("function").and_then(Value::as_object) else {
+        return false;
+    };
+    if func.len() != 2 || func.get("name").and_then(Value::as_str) != Some(expected_name) {
+        return false;
+    }
+    func.get("arguments")
+        .and_then(Value::as_str)
+        .is_some_and(args_matches)
+}
+
+fn anthropic_replay_blocks<'a>(
+    message: &'a Value,
+    original: &'a Value,
+    validated: bool,
+    out: &mut Vec<AnthropicBlock<'a>>,
+) -> Result<(), String> {
+    let blocks = original.as_array().ok_or("malformed protocol array")?;
+    if validated {
+        for block in blocks {
+            match text(block, "type")? {
+                "text" => out.push(AnthropicBlock::Text {
+                    text: text(block, "text")?,
+                }),
+                "tool_use" => {
+                    let input = block
+                        .get("input")
+                        .filter(|v| v.is_object())
+                        .ok_or("tool input must be an object")?;
+                    out.push(AnthropicBlock::ToolUse {
+                        id: text(block, "id")?,
+                        name: text(block, "name")?,
+                        input: AnthropicToolInput::Borrowed(input),
+                    });
+                }
+                _ => return Err("unsupported Anthropic content capability".into()),
+            }
+        }
+        return Ok(());
+    }
+    let expected_content = message.get("content").and_then(Value::as_str);
+    let expected_calls = message.get("tool_calls").and_then(Value::as_array);
+    let mut content_pos = 0usize;
+    let mut content_matches = expected_content.is_some();
+    let mut has_non_whitespace = false;
+    let mut call_index = 0usize;
+    let mut calls_match = expected_calls.is_some();
+    for block in blocks {
+        match text(block, "type")? {
+            "text" => {
+                let value = text(block, "text")?;
+                has_non_whitespace |= !value.trim().is_empty();
+                if let Some(expected) = expected_content {
+                    if content_matches && expected[content_pos..].starts_with(value) {
+                        content_pos += value.len();
+                    } else {
+                        content_matches = false;
+                    }
+                }
+                out.push(AnthropicBlock::Text { text: value });
+            }
+            "tool_use" => {
+                let input = block
+                    .get("input")
+                    .filter(|v| v.is_object())
+                    .ok_or("tool input must be an object")?;
+                let id = text(block, "id")?;
+                let name = text(block, "name")?;
+                if calls_match {
+                    calls_match = expected_calls
+                        .and_then(|calls| calls.get(call_index))
+                        .is_some_and(|call| {
+                            tool_call_matches(call, id, name, |args| json_matches_str(input, args))
+                        });
+                }
+                call_index += 1;
+                out.push(AnthropicBlock::ToolUse {
+                    id,
+                    name,
+                    input: AnthropicToolInput::Borrowed(input),
+                });
+            }
+            // Extended thinking / server-side tools need additional replay semantics.
+            _ => return Err("unsupported Anthropic content capability".into()),
+        }
+    }
+    if call_index == 0 && !has_non_whitespace {
+        return Err("assistant response has neither tools nor nonempty text".into());
+    }
+    let content_ok =
+        content_matches && expected_content.is_some_and(|expected| content_pos == expected.len());
+    let calls_ok = calls_match && expected_calls.is_some_and(|calls| calls.len() == call_index);
+    if !content_ok || !calls_ok {
+        return Err("Anthropic replay does not match assistant message".into());
+    }
+    Ok(())
+}
+
+fn anthropic_input<'a>(
+    messages: &'a [Value],
+    session: Option<&RequestSession>,
+) -> Result<(Vec<AnthropicTextBlock<'a>>, Vec<AnthropicTurn<'a>>), String> {
     let mut system = Vec::new();
-    let mut turns: Vec<Value> = Vec::new();
-    for message in messages {
+    let mut turns: Vec<AnthropicTurn<'a>> = Vec::new();
+    for (index, message) in messages.iter().enumerate() {
         let role = text(message, "role")?;
         if role == "system" {
             if !turns.is_empty() {
                 return Err("Anthropic system messages must precede conversation".into());
             }
-            system.push(json!({"type":"text","text":text(message,"content")?}));
+            system.push(AnthropicTextBlock {
+                r#type: "text",
+                text: text(message, "content")?,
+            });
             continue;
         }
-        let mut blocks = Vec::new();
-        let role = match role {
-            "tool" => {
-                blocks.push(json!({"type":"tool_result","tool_use_id":text(message,"tool_call_id")?,"content":text(message,"content")?}));
-                "user"
-            }
-            "user" => {
-                blocks.push(json!({"type":"text","text":text(message,"content")?}));
-                "user"
-            }
-            "assistant" => {
-                if let Some(content) = message.get("content").filter(|v| !v.is_null()) {
-                    let content = content.as_str().ok_or("unsupported assistant content")?;
-                    if !content.is_empty() {
-                        blocks.push(json!({"type":"text","text":content}));
-                    }
-                }
-                if let Some(calls) = message.get("tool_calls").filter(|v| !v.is_null()) {
-                    for call in calls.as_array().ok_or("invalid tool calls")? {
-                        if call["type"] != "function" {
-                            return Err("unsupported tool call type".into());
-                        }
-                        let args: Value =
-                            serde_json::from_str(text(&call["function"], "arguments")?)
-                                .map_err(|_| "invalid tool arguments")?;
-                        if !args.is_object() {
-                            return Err("tool arguments must be an object".into());
-                        }
-                        blocks.push(json!({"type":"tool_use","id":text(call,"id")?,"name":text(&call["function"],"name")?,"input":args}));
-                    }
-                }
-                if let Some(original) = message.get("_anthropic_content") {
-                    let stop = if message["tool_calls"]
-                        .as_array()
-                        .is_some_and(|c| !c.is_empty())
-                    {
-                        "tool_use"
-                    } else {
-                        "end_turn"
-                    };
-                    let canonical = anthropic_output(
-                        &json!({"type":"message","role":"assistant","content":original,"stop_reason":stop}),
-                    )?;
-                    if canonical["content"] != message["content"]
-                        || canonical["tool_calls"] != message["tool_calls"]
-                    {
-                        return Err("Anthropic replay does not match assistant message".into());
-                    }
-                    blocks = array(&canonical, "_anthropic_content")?.clone();
-                }
-                "assistant"
-            }
+        let target_role = match role {
+            "tool" | "user" => "user",
+            "assistant" => "assistant",
             _ => return Err("unsupported Anthropic message role".into()),
         };
-        match turns
-            .last_mut()
-            .filter(|m| m["role"] == role)
-            .and_then(|m| m["content"].as_array_mut())
-        {
-            Some(content) => content.extend(blocks),
-            None => turns.push(json!({"role":role,"content":blocks})),
+        if turns.last().is_none_or(|turn| turn.role != target_role) {
+            turns.push(AnthropicTurn {
+                role: target_role,
+                content: Vec::new(),
+            });
+        }
+        let out = &mut turns.last_mut().expect("turn just ensured").content;
+        match role {
+            "tool" => {
+                out.push(AnthropicBlock::ToolResult {
+                    tool_use_id: text(message, "tool_call_id")?,
+                    content: text(message, "content")?,
+                });
+            }
+            "user" => {
+                out.push(AnthropicBlock::Text {
+                    text: text(message, "content")?,
+                });
+            }
+            "assistant" => {
+                if let Some(original) = message.get("_anthropic_content") {
+                    let validated = session.is_some_and(|s| s.is_validated(index));
+                    anthropic_replay_blocks(message, original, validated, out)?;
+                } else {
+                    if let Some(content) = message.get("content").filter(|v| !v.is_null()) {
+                        let content = content.as_str().ok_or("unsupported assistant content")?;
+                        if !content.is_empty() {
+                            out.push(AnthropicBlock::Text { text: content });
+                        }
+                    }
+                    if let Some(calls) = message.get("tool_calls").filter(|v| !v.is_null()) {
+                        for call in calls.as_array().ok_or("invalid tool calls")? {
+                            if call["type"] != "function" {
+                                return Err("unsupported tool call type".into());
+                            }
+                            let args: Value =
+                                serde_json::from_str(text(&call["function"], "arguments")?)
+                                    .map_err(|_| "invalid tool arguments")?;
+                            if !args.is_object() {
+                                return Err("tool arguments must be an object".into());
+                            }
+                            out.push(AnthropicBlock::ToolUse {
+                                id: text(call, "id")?,
+                                name: text(&call["function"], "name")?,
+                                input: AnthropicToolInput::Owned(args),
+                            });
+                        }
+                    }
+                }
+            }
+            _ => unreachable!(),
         }
     }
-    let mut payload =
-        json!({"model":model,"messages":turns,"max_tokens":max_tokens,"stream":false});
-    if !system.is_empty() {
-        payload["system"] = json!(system);
-    }
-    Ok(payload)
+    Ok((system, turns))
 }
 
 fn anthropic_output(body: &Value) -> Result<Value, String> {
@@ -707,50 +1031,346 @@ fn array<'a>(v: &'a Value, key: &str) -> Result<&'a Vec<Value>, String> {
         .and_then(Value::as_array)
         .ok_or_else(|| "malformed protocol array".into())
 }
-fn translate_tools(tools: &[Value], protocol: Protocol) -> Result<Vec<Value>, String> {
-    tools.iter().map(|tool| {
-        if tool["type"] != "function" { return Err("only function tools are supported".into()); }
-        let function = &tool["function"];
-        let name = text(function, "name")?;
-        if !function["parameters"].is_object() { return Err("function parameters must be an object".into()); }
-        let mut translated = if protocol == Protocol::Responses {
+fn translate_tools<'a>(
+    tools: &'a [Value],
+    protocol: Protocol,
+) -> Result<PreparedTools<'a>, String> {
+    if protocol == Protocol::ChatCompletions {
+        return Ok(PreparedTools(PreparedToolsKind::ChatCompletions(tools)));
+    }
+    if protocol == Protocol::Responses {
+        let mut translated = Vec::with_capacity(tools.len());
+        for tool in tools {
+            if tool["type"] != "function" {
+                return Err("only function tools are supported".into());
+            }
+            let function = &tool["function"];
+            let name = text(function, "name")?;
+            let parameters = function
+                .get("parameters")
+                .filter(|v| v.is_object())
+                .ok_or("function parameters must be an object")?;
             // Preserve the host's non-strict schemas instead of letting a provider
             // normalize optional arguments into required properties.
-            json!({"type":"function","name":name,"parameters":function["parameters"],"strict":false})
-        } else {
-            json!({"name":name,"input_schema":function["parameters"]})
-        };
-        for key in ["description", "strict"] {
-            if let Some(value) = function.get(key) { translated[key] = value.clone(); }
+            translated.push(ResponsesTool {
+                r#type: "function",
+                name,
+                parameters,
+                description: function.get("description"),
+                strict: function.get("strict").unwrap_or(&FALSE_VALUE),
+            });
         }
-        Ok(translated)
-    }).collect()
+        return Ok(PreparedTools(PreparedToolsKind::Responses(translated)));
+    }
+    let mut translated = Vec::with_capacity(tools.len());
+    for tool in tools {
+        if tool["type"] != "function" {
+            return Err("only function tools are supported".into());
+        }
+        let function = &tool["function"];
+        let name = text(function, "name")?;
+        let input_schema = function
+            .get("parameters")
+            .filter(|v| v.is_object())
+            .ok_or("function parameters must be an object")?;
+        translated.push(AnthropicTool {
+            name,
+            input_schema,
+            description: function.get("description"),
+            strict: function.get("strict"),
+        });
+    }
+    Ok(PreparedTools(PreparedToolsKind::Anthropic(translated)))
 }
 
-fn responses_input(messages: &[Value]) -> Result<Vec<Value>, String> {
-    let mut input = Vec::new();
-    for message in messages {
+#[derive(serde::Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ResponsesMessagePart<'a> {
+    OutputText { text: &'a str, annotations: [(); 0] },
+    Refusal { refusal: &'a str },
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum ResponsesInputItem<'a> {
+    RoleMessage {
+        role: &'a str,
+        content: &'a str,
+    },
+    FunctionCallOutput {
+        r#type: &'static str,
+        call_id: &'a str,
+        output: &'a str,
+    },
+    FunctionCall {
+        r#type: &'static str,
+        call_id: &'a str,
+        name: &'a str,
+        arguments: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        status: Option<&'static str>,
+    },
+    AssistantMessage {
+        r#type: &'static str,
+        role: &'static str,
+        content: Vec<ResponsesMessagePart<'a>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        phase: Option<&'a Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        status: Option<&'static str>,
+    },
+    Reasoning {
+        r#type: &'static str,
+        summary: &'a [Value],
+        #[serde(skip_serializing_if = "Option::is_none")]
+        encrypted_content: Option<&'a Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        content: Option<&'a [Value]>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        status: Option<&'static str>,
+    },
+}
+
+fn responses_replay_items<'a>(
+    message: &'a Value,
+    output: &'a Value,
+    validated: bool,
+    input: &mut Vec<ResponsesInputItem<'a>>,
+) -> Result<(), String> {
+    let items = output.as_array().ok_or("missing Responses output")?;
+    let expected_content = (!validated)
+        .then(|| message.get("content").and_then(Value::as_str))
+        .flatten();
+    let expected_calls = (!validated)
+        .then(|| message.get("tool_calls").and_then(Value::as_array))
+        .flatten();
+    let mut content_pos = 0usize;
+    let mut content_matches = expected_content.is_some();
+    let mut has_non_whitespace = false;
+    let mut call_index = 0usize;
+    let mut calls_match = expected_calls.is_some();
+
+    for item in items {
+        if !validated && item.get("status").is_some_and(|v| v != "completed") {
+            return Err("incomplete Responses output item".into());
+        }
+        let status = item.get("status").map(|_| "completed");
+        let parsed = match text(item, "type")? {
+            "function_call" => {
+                let call_id = text(item, "call_id")?;
+                let name = text(item, "name")?;
+                let arguments = text(item, "arguments")?;
+                if !validated {
+                    if calls_match {
+                        calls_match = expected_calls
+                            .and_then(|calls| calls.get(call_index))
+                            .is_some_and(|call| {
+                                tool_call_matches(call, call_id, name, |args| args == arguments)
+                            });
+                    }
+                    call_index += 1;
+                }
+                let id = match item.get("id") {
+                    Some(v) => Some(v.as_str().ok_or("invalid Responses item ID")?),
+                    None => None,
+                };
+                ResponsesInputItem::FunctionCall {
+                    r#type: "function_call",
+                    call_id,
+                    name,
+                    arguments,
+                    id,
+                    status,
+                }
+            }
+            "message" => {
+                if !validated && item["role"] != "assistant" {
+                    return Err("expected assistant role".into());
+                }
+                let raw_parts = array(item, "content")?;
+                let mut parts = Vec::with_capacity(raw_parts.len());
+                for part in raw_parts {
+                    match text(part, "type")? {
+                        "output_text" => {
+                            let value = text(part, "text")?;
+                            if !validated {
+                                has_non_whitespace |= !value.trim().is_empty();
+                                if let Some(expected) = expected_content {
+                                    if content_matches && expected[content_pos..].starts_with(value)
+                                    {
+                                        content_pos += value.len();
+                                    } else {
+                                        content_matches = false;
+                                    }
+                                }
+                            }
+                            parts.push(ResponsesMessagePart::OutputText {
+                                text: value,
+                                annotations: [],
+                            });
+                        }
+                        "refusal" => {
+                            let value = text(part, "refusal")?;
+                            if !validated {
+                                has_non_whitespace |= !value.trim().is_empty();
+                                if let Some(expected) = expected_content {
+                                    if content_matches && expected[content_pos..].starts_with(value)
+                                    {
+                                        content_pos += value.len();
+                                    } else {
+                                        content_matches = false;
+                                    }
+                                }
+                            }
+                            parts.push(ResponsesMessagePart::Refusal { refusal: value });
+                        }
+                        _ => return Err("unsupported Responses content capability".into()),
+                    }
+                }
+                let phase = match item.get("phase") {
+                    Some(phase) => {
+                        if !validated
+                            && !phase.is_null()
+                            && !matches!(phase.as_str(), Some("commentary" | "final_answer"))
+                        {
+                            return Err("invalid Responses message phase".into());
+                        }
+                        Some(phase)
+                    }
+                    None => None,
+                };
+                let id = match item.get("id") {
+                    Some(v) => Some(v.as_str().ok_or("invalid Responses item ID")?),
+                    None => None,
+                };
+                ResponsesInputItem::AssistantMessage {
+                    r#type: "message",
+                    role: "assistant",
+                    content: parts,
+                    phase,
+                    id,
+                    status,
+                }
+            }
+            "reasoning" => {
+                let summary = array(item, "summary")?;
+                if !validated {
+                    for part in summary {
+                        if part["type"] != "summary_text" {
+                            return Err("unsupported reasoning summary".into());
+                        }
+                        text(part, "text")?;
+                    }
+                }
+                let encrypted_content = match item.get("encrypted_content") {
+                    Some(encrypted) => {
+                        if !validated && !encrypted.is_null() && !encrypted.is_string() {
+                            return Err("invalid encrypted reasoning".into());
+                        }
+                        Some(encrypted)
+                    }
+                    None => None,
+                };
+                let content = match item.get("content") {
+                    Some(parts) => {
+                        let arr = parts.as_array().ok_or("invalid reasoning content")?;
+                        if !validated {
+                            for part in arr {
+                                if part["type"] != "reasoning_text" {
+                                    return Err("unsupported reasoning content".into());
+                                }
+                                text(part, "text")?;
+                            }
+                        }
+                        Some(arr.as_slice())
+                    }
+                    None => None,
+                };
+                let id = match item.get("id") {
+                    Some(v) => Some(v.as_str().ok_or("invalid Responses item ID")?),
+                    None => None,
+                };
+                ResponsesInputItem::Reasoning {
+                    r#type: "reasoning",
+                    summary: summary.as_slice(),
+                    encrypted_content,
+                    content,
+                    id,
+                    status,
+                }
+            }
+            _ => return Err("unsupported Responses output capability".into()),
+        };
+        input.push(parsed);
+    }
+
+    if !validated {
+        if call_index == 0 && !has_non_whitespace {
+            return Err("assistant response has neither tools nor nonempty text".into());
+        }
+        let content_ok = content_matches
+            && expected_content.is_some_and(|expected| content_pos == expected.len());
+        let calls_ok = calls_match && expected_calls.is_some_and(|calls| calls.len() == call_index);
+        if !content_ok || !calls_ok {
+            return Err("Responses replay does not match assistant message".into());
+        }
+    }
+    Ok(())
+}
+
+fn responses_input<'a>(
+    messages: &'a [Value],
+    session: Option<&RequestSession>,
+) -> Result<Vec<ResponsesInputItem<'a>>, String> {
+    let mut input = Vec::with_capacity(messages.len());
+    for (index, message) in messages.iter().enumerate() {
         match text(message, "role")? {
-            "system" | "developer" | "user" => input.push(json!({"role":message["role"],"content":text(message,"content")?})),
-            "tool" => input.push(json!({"type":"function_call_output","call_id":text(message,"tool_call_id")?,"output":text(message,"content")?})),
+            role @ ("system" | "developer" | "user") => {
+                input.push(ResponsesInputItem::RoleMessage {
+                    role,
+                    content: text(message, "content")?,
+                });
+            }
+            "tool" => {
+                input.push(ResponsesInputItem::FunctionCallOutput {
+                    r#type: "function_call_output",
+                    call_id: text(message, "tool_call_id")?,
+                    output: text(message, "content")?,
+                });
+            }
             "assistant" => {
                 if let Some(output) = message.get("_responses_output") {
                     // Metadata is only replayable if it describes exactly the exposed
                     // canonical message. Never hide tool calls from agent validation.
-                    let canonical = responses_output(output)?;
-                    if canonical["content"] != message["content"] || canonical["tool_calls"] != message["tool_calls"] {
-                        return Err("Responses replay does not match assistant message".into());
-                    }
-                    input.extend(array(&canonical,"_responses_output")?.iter().cloned());
+                    let validated = session.is_some_and(|s| s.is_validated(index));
+                    responses_replay_items(message, output, validated, &mut input)?;
                 } else {
                     if let Some(content) = message.get("content").filter(|v| !v.is_null()) {
                         let content = content.as_str().ok_or("unsupported assistant content")?;
-                        input.push(json!({"role":"assistant","content":content}));
+                        input.push(ResponsesInputItem::RoleMessage {
+                            role: "assistant",
+                            content,
+                        });
                     }
                     if let Some(calls) = message.get("tool_calls").filter(|v| !v.is_null()) {
                         for call in calls.as_array().ok_or("invalid tool calls")? {
-                            if call["type"] != "function" { return Err("unsupported tool call type".into()); }
-                            input.push(json!({"type":"function_call","call_id":text(call,"id")?,"name":text(&call["function"],"name")?,"arguments":text(&call["function"],"arguments")?}));
+                            if call["type"] != "function" {
+                                return Err("unsupported tool call type".into());
+                            }
+                            input.push(ResponsesInputItem::FunctionCall {
+                                r#type: "function_call",
+                                call_id: text(call, "id")?,
+                                name: text(&call["function"], "name")?,
+                                arguments: text(&call["function"], "arguments")?,
+                                id: None,
+                                status: None,
+                            });
                         }
                     }
                 }
@@ -936,6 +1556,117 @@ fn responses_stream(reader: impl std::io::Read) -> Result<Value, String> {
         } else if !line.starts_with(':') && !line.starts_with("id:") && !line.starts_with("retry:")
         {
             return Err("invalid Responses stream framing".into());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn prepared_session_matches_unprepared_serialization_over_64_turns() {
+        let tools: Vec<Value> = (0..20)
+            .map(|i| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": format!("tool_{i}"),
+                        "description": format!("Tool {i} description"),
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "path": {"type": "string"},
+                                "step": {"type": "integer"}
+                            },
+                            "required": ["path"]
+                        }
+                    }
+                })
+            })
+            .collect();
+
+        for protocol in [
+            Protocol::Responses,
+            Protocol::Anthropic,
+            Protocol::ChatCompletions,
+        ] {
+            let client =
+                ChatClient::with_protocol("http://127.0.0.1:9/v1", "test-model", None, protocol)
+                    .unwrap();
+            let prepared = client.prepare_tools(&tools).unwrap();
+            let mut session = RequestSession::new();
+            let mut messages = vec![
+                json!({"role": "system", "content": "system"}),
+                json!({"role": "user", "content": "task"}),
+            ];
+
+            let started = Instant::now();
+            let mut total_bytes = 0usize;
+            for turn in 1..=64 {
+                let body = client
+                    .serialize_request(&messages, &prepared, Some(&mut session))
+                    .unwrap();
+                total_bytes += body.len();
+                if turn == 64 {
+                    let uncached = client
+                        .serialize_request(&messages, &prepared, None)
+                        .unwrap();
+                    assert_eq!(body, uncached);
+                }
+                let call_id = format!("c{turn}");
+                let args = json!({"path": format!("file_{turn}.rs"), "step": turn});
+                let assistant = match protocol {
+                    Protocol::Responses => json!({
+                        "role": "assistant",
+                        "content": format!("step {turn}"),
+                        "tool_calls": [{
+                            "id": call_id,
+                            "type": "function",
+                            "function": {"name": "tool_0", "arguments": args.to_string()}
+                        }],
+                        "_responses_output": [
+                            {"type": "reasoning", "id": format!("r{turn}"), "summary": [{"type": "summary_text", "text": "thinking"}], "encrypted_content": "opaque"},
+                            {"type": "message", "id": format!("m{turn}"), "status": "completed", "role": "assistant", "phase": "commentary", "content": [{"type": "output_text", "text": format!("step {turn}"), "annotations": []}]},
+                            {"type": "function_call", "id": format!("f{turn}"), "status": "completed", "call_id": call_id, "name": "tool_0", "arguments": args.to_string()}
+                        ]
+                    }),
+                    Protocol::Anthropic => json!({
+                        "role": "assistant",
+                        "content": format!("step {turn}"),
+                        "tool_calls": [{
+                            "id": call_id,
+                            "type": "function",
+                            "function": {"name": "tool_0", "arguments": args.to_string()}
+                        }],
+                        "_anthropic_content": [
+                            {"type": "text", "text": format!("step {turn}")},
+                            {"type": "tool_use", "id": call_id, "name": "tool_0", "input": args}
+                        ]
+                    }),
+                    Protocol::ChatCompletions => json!({
+                        "role": "assistant",
+                        "content": format!("step {turn}"),
+                        "tool_calls": [{
+                            "id": call_id,
+                            "type": "function",
+                            "function": {"name": "tool_0", "arguments": args.to_string()}
+                        }]
+                    }),
+                };
+                messages.push(assistant);
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": "x".repeat(4096)
+                }));
+            }
+            let elapsed = started.elapsed();
+            assert!(total_bytes > 0);
+            eprintln!(
+                "pure 64-turn serialize_request {protocol:?}: {elapsed:?} ({total_bytes} total wire bytes)"
+            );
         }
     }
 }

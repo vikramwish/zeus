@@ -522,3 +522,306 @@ fn responses_full_tool_cycle_preserves_reasoning_and_auth() {
         Protocol::Responses
     );
 }
+
+struct MultiTurnHost {
+    tool_count: usize,
+    payload_bytes: usize,
+    compaction_limit: usize,
+    calls: Mutex<usize>,
+}
+impl ToolHost for MultiTurnHost {
+    fn schemas(&self) -> Vec<Value> {
+        (0..self.tool_count)
+            .map(|i| {
+                let name = if i == 0 {
+                    "inspect".to_string()
+                } else {
+                    format!("tool_{i}")
+                };
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "description": format!("Tool {i} description with schema metadata"),
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "path": {"type": "string", "description": "Target path"},
+                                "step": {"type": "integer", "description": "Turn index"},
+                                "options": {
+                                    "type": "object",
+                                    "properties": {
+                                        "recursive": {"type": "boolean"},
+                                        "max_depth": {"type": "integer"}
+                                    }
+                                }
+                            },
+                            "required": ["path"]
+                        }
+                    }
+                })
+            })
+            .collect()
+    }
+    fn call(&self, _: &str, args: Value) -> Result<Value, String> {
+        let mut count = self.calls.lock().unwrap();
+        *count += 1;
+        Ok(json!({
+            "step": args["step"],
+            "data": "x".repeat(self.payload_bytes),
+        }))
+    }
+    fn compaction_threshold(&self) -> usize {
+        self.compaction_limit
+    }
+}
+
+#[test]
+fn multi_turn_64_with_tool_calls_and_replay_metadata() {
+    const TURNS: usize = 64;
+    for protocol in [
+        Protocol::Responses,
+        Protocol::Anthropic,
+        Protocol::ChatCompletions,
+    ] {
+        let mut replies = Vec::with_capacity(TURNS);
+        for turn in 1..TURNS {
+            let call_id = format!("call_{turn}");
+            let path = format!("src/file_{turn}.rs");
+            let reply = match protocol {
+                Protocol::Responses => completed(json!([
+                    {"type":"reasoning","id":format!("r_{turn}"),"summary":[{"type":"summary_text","text":"analyzing"}],"encrypted_content":"opaque"},
+                    {"type":"message","id":format!("m_{turn}"),"status":"completed","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":format!("step {turn}"),"annotations":[]}]},
+                    {"type":"function_call","id":format!("f_{turn}"),"status":"completed","call_id":call_id,"name":"inspect","arguments":json!({"path":path,"step":turn}).to_string()}
+                ])),
+                Protocol::Anthropic => anthropic(
+                    json!([
+                        {"type":"text","text":format!("step {turn}")},
+                        {"type":"tool_use","id":call_id,"name":"inspect","input":{"path":path,"step":turn}}
+                    ]),
+                    "tool_use",
+                ),
+                Protocol::ChatCompletions => json!({
+                    "choices": [{
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": format!("step {turn}"),
+                            "tool_calls": [{
+                                "id": call_id,
+                                "type": "function",
+                                "function": {
+                                    "name": "inspect",
+                                    "arguments": json!({"path":path,"step":turn}).to_string()
+                                }
+                            }]
+                        }
+                    }]
+                })
+                .to_string(),
+            };
+            replies.push((200, reply));
+        }
+        let final_reply = match protocol {
+            Protocol::Responses => completed(json!([
+                {"type":"message","id":"m_final","status":"completed","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"done","annotations":[]}]}
+            ])),
+            Protocol::Anthropic => anthropic(json!([{"type":"text","text":"done"}]), "end_turn"),
+            Protocol::ChatCompletions => json!({
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "done"}
+                }]
+            })
+            .to_string(),
+        };
+        replies.push((200, final_reply));
+
+        let server = Fixture::new(replies);
+        let host = MultiTurnHost {
+            tool_count: 20,
+            payload_bytes: 4096,
+            compaction_limit: 4 * 1024 * 1024,
+            calls: Mutex::new(0),
+        };
+        let started = Instant::now();
+        let result = agent::run(&server.client(protocol), &host, "system", "task", TURNS).unwrap();
+        let elapsed = started.elapsed();
+        eprintln!("64-turn {protocol:?} elapsed: {elapsed:?}");
+
+        assert_eq!(result.text, "done");
+        assert_eq!(result.tool_calls, TURNS - 1);
+        assert_eq!(*host.calls.lock().unwrap(), TURNS - 1);
+
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), TURNS);
+        let (_, last_body) = requests.last().unwrap();
+        assert_eq!(last_body["tools"].as_array().unwrap().len(), 20);
+        match protocol {
+            Protocol::Responses => {
+                // system + user + 63 * (reasoning + message + function_call + function_call_output)
+                let input = last_body["input"].as_array().unwrap();
+                assert_eq!(input.len(), 2 + (TURNS - 1) * 4);
+                assert_eq!(input[2]["type"], "reasoning");
+                assert_eq!(input[3]["phase"], "commentary");
+                assert_eq!(input[4]["type"], "function_call");
+                assert_eq!(input[5]["type"], "function_call_output");
+            }
+            Protocol::Anthropic => {
+                // user + 63 * (assistant + user tool_result)
+                let messages = last_body["messages"].as_array().unwrap();
+                assert_eq!(messages.len(), 1 + (TURNS - 1) * 2);
+                assert_eq!(messages[1]["role"], "assistant");
+                assert_eq!(messages[1]["content"][1]["type"], "tool_use");
+                assert_eq!(messages[2]["role"], "user");
+                assert_eq!(messages[2]["content"][0]["type"], "tool_result");
+            }
+            Protocol::ChatCompletions => {
+                // system + user + 63 * (assistant + tool)
+                let messages = last_body["messages"].as_array().unwrap();
+                assert_eq!(messages.len(), 2 + (TURNS - 1) * 2);
+            }
+        }
+    }
+}
+
+#[test]
+fn compaction_refreshes_elided_tool_results_across_protocols() {
+    const TURNS: usize = 8;
+    for protocol in [Protocol::Responses, Protocol::Anthropic] {
+        let mut replies = Vec::with_capacity(TURNS);
+        for turn in 1..TURNS {
+            let call_id = format!("c{turn}");
+            let reply = if protocol == Protocol::Responses {
+                completed(json!([
+                    {"type":"function_call","id":format!("f{turn}"),"status":"completed","call_id":call_id,"name":"inspect","arguments":json!({"path":"a","step":turn}).to_string()}
+                ]))
+            } else {
+                anthropic(
+                    json!([{"type":"tool_use","id":call_id,"name":"inspect","input":{"path":"a","step":turn}}]),
+                    "tool_use",
+                )
+            };
+            replies.push((200, reply));
+        }
+        replies.push((
+            200,
+            if protocol == Protocol::Responses {
+                completed(text_output())
+            } else {
+                anthropic(json!([{"type":"text","text":"finished"}]), "end_turn")
+            },
+        ));
+        let server = Fixture::new(replies);
+        let host = MultiTurnHost {
+            tool_count: 1,
+            payload_bytes: 16 * 1024,
+            compaction_limit: 64 * 1024,
+            calls: Mutex::new(0),
+        };
+        let result = agent::run(&server.client(protocol), &host, "s", "t", TURNS).unwrap();
+        assert_eq!(result.text, "finished");
+        let requests = server.requests.lock().unwrap();
+        let (_, last_body) = requests.last().unwrap();
+        let first_tool_output = if protocol == Protocol::Responses {
+            last_body["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["type"] == "function_call_output" && item["call_id"] == "c1")
+                .unwrap()["output"]
+                .as_str()
+                .unwrap()
+        } else {
+            last_body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find_map(|m| {
+                    m["content"].as_array().and_then(|blocks| {
+                        blocks
+                            .iter()
+                            .find(|b| b["type"] == "tool_result" && b["tool_use_id"] == "c1")
+                    })
+                })
+                .unwrap()["content"]
+                .as_str()
+                .unwrap()
+        };
+        assert!(
+            first_tool_output.starts_with("{\"elided\":true"),
+            "expected compacted tool result in wire payload for {protocol:?}, got: {first_tool_output}"
+        );
+    }
+}
+
+#[test]
+fn replay_validation_normalizes_fields_and_rejects_tampered_arguments() {
+    // Responses: extra fields are stripped and output_text annotations are normalized to [].
+    let server = Fixture::new(vec![(200, completed(text_output()))]);
+    let message = json!({
+        "role": "assistant",
+        "content": "hello",
+        "tool_calls": [],
+        "_responses_output": [{
+            "type": "message",
+            "id": "m1",
+            "status": "completed",
+            "role": "assistant",
+            "extra_field": "must_be_dropped",
+            "content": [{
+                "type": "output_text",
+                "text": "hello",
+                "annotations": [{"type": "url_citation", "url": "https://example.com"}],
+                "extra_part_field": true
+            }]
+        }]
+    });
+    server
+        .client(Protocol::Responses)
+        .complete(&[message], &[])
+        .unwrap();
+    let requests = server.requests.lock().unwrap();
+    let replayed = &requests[0].1["input"][0];
+    assert_eq!(
+        *replayed,
+        json!({
+            "type": "message",
+            "id": "m1",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "hello", "annotations": []}]
+        })
+    );
+
+    // Tampered tool_calls arguments must be rejected before connecting for both protocols.
+    for protocol in [Protocol::Responses, Protocol::Anthropic] {
+        let server = Fixture::new(vec![]);
+        let mut msg = json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "type": "function",
+                "id": "c1",
+                "function": {"name": "inspect", "arguments": "{\"path\":\"tampered\"}"}
+            }]
+        });
+        if protocol == Protocol::Responses {
+            msg["_responses_output"] = json!([{
+                "type": "function_call",
+                "call_id": "c1",
+                "name": "inspect",
+                "arguments": "{\"path\":\"original\"}"
+            }]);
+        } else {
+            msg["_anthropic_content"] = json!([{
+                "type": "tool_use",
+                "id": "c1",
+                "name": "inspect",
+                "input": {"path": "original"}
+            }]);
+        }
+        assert!(server.client(protocol).complete(&[msg], &[]).is_err());
+        assert!(server.requests.lock().unwrap().is_empty());
+    }
+}

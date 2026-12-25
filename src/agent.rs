@@ -247,6 +247,8 @@ pub fn run(
             return Err("invalid or duplicate tool schema".into());
         }
     }
+    let prepared_tools = client.prepare_tools(&tools)?;
+    let mut session = crate::model::RequestSession::new();
     let mut ids = std::collections::HashSet::new();
     let mut messages = Vec::new();
     let mut context_bytes = 2;
@@ -267,12 +269,13 @@ pub fn run(
         if context_bytes > host.compaction_threshold() {
             let elided = compact(&mut messages, &mut context_bytes, PROTECT_LAST_TOOL_RESULTS)?;
             if elided > 0 {
+                session.invalidate_tool_results();
                 host.observe("compaction", json!({"turn":turn,"reason":"threshold","elided":elided,"bytes_after":context_bytes}))?;
             }
         }
         // A signal during a blocking request surfaces as a transport error;
         // report the cancellation, not the interrupted read.
-        let message = match client.complete(&messages, &tools) {
+        let message = match client.complete_prepared(&messages, &prepared_tools, &mut session) {
             Ok(message) => message,
             Err(error) => {
                 crate::cancel::check()?;
@@ -285,9 +288,10 @@ pub fn run(
                 if elided == 0 {
                     return Err(error);
                 }
+                session.invalidate_tool_results();
                 host.observe("compaction", json!({"turn":turn,"reason":"provider_overflow","elided":elided,"bytes_after":context_bytes,"error":error}))?;
                 client
-                    .complete(&messages, &tools)
+                    .complete_prepared(&messages, &prepared_tools, &mut session)
                     .map_err(|e| crate::cancel::check().err().unwrap_or(e))?
             }
         };
