@@ -1,5 +1,5 @@
 use std::path::Path;
-use zeus::process::bubblewrap_args;
+use zeus::process::{bubblewrap_args, seatbelt_profile};
 
 // The bubblewrap command line is pure data, so its invariants are checked on
 // every platform even though bwrap itself only runs on Linux.
@@ -79,6 +79,62 @@ fn bubblewrap_profile_rejects_unencodable_paths() {
     let temp = tempfile::tempdir().unwrap();
     let bad = temp.path().join("has\nnewline");
     assert!(bubblewrap_args(temp.path(), &bad, temp.path(), &[]).is_err());
+}
+
+// The Seatbelt profile is pure data, so its invariants are checked on every
+// platform even though sandbox-exec only runs on macOS.
+#[test]
+fn seatbelt_profile_denies_mach_lookup_and_restricts_writes() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("candidate");
+    std::fs::create_dir(&root).unwrap();
+    let exe = temp.path().join("python3");
+    let launcher = temp.path().join("zeus");
+    let script = temp.path().join("check.py");
+    let profile = seatbelt_profile(&root, &exe, &launcher, std::slice::from_ref(&script)).unwrap();
+
+    assert!(
+        profile.starts_with("(version 1)(deny default)"),
+        "{profile}"
+    );
+    // Never emit a blanket mach-lookup grant or allow user-session Mach services.
+    assert!(!profile.contains("(allow mach-lookup)"), "{profile}");
+    assert!(!profile.contains("mach-lookup"), "{profile}");
+    for forbidden in [
+        "com.apple.pasteboard.1",
+        "com.apple.coreservices.launchservicesd",
+        "(allow network",
+    ] {
+        assert!(!profile.contains(forbidden), "{forbidden} in {profile}");
+    }
+    // Writable only for the candidate subpath and /dev/null.
+    let s = |p: &Path| p.to_str().unwrap().to_string();
+    assert!(
+        profile.contains(&format!(
+            "(allow file-read* file-write* (subpath \"{}\"))",
+            s(&root)
+        )),
+        "{profile}"
+    );
+    assert!(
+        profile.contains("(allow file-write* (literal \"/dev/null\"))"),
+        "{profile}"
+    );
+    assert_eq!(profile.matches("file-write*").count(), 2, "{profile}");
+    // Read-only literals for the executable, launcher, and explicit external files.
+    for file in [&exe, &launcher, &script] {
+        assert!(
+            profile.contains(&format!("(allow file-read* (literal \"{}\"))", s(file))),
+            "{profile}"
+        );
+    }
+}
+
+#[test]
+fn seatbelt_profile_rejects_unencodable_paths() {
+    let temp = tempfile::tempdir().unwrap();
+    let bad = temp.path().join("has\nnewline");
+    assert!(seatbelt_profile(temp.path(), &bad, temp.path(), &[]).is_err());
 }
 
 #[test]

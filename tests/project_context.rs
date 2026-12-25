@@ -254,6 +254,24 @@ fn skills_are_discovered_lazily_with_current_digest_and_exact_paths() {
 }
 
 #[test]
+fn list_skills_ignores_oversize_nested_assets_without_reading_them() {
+    let (_temp, workspace) = fixture(&[("skills/good/SKILL.md", b"good")]);
+    let assets_dir = workspace.root.join("skills/good/assets");
+    fs::create_dir_all(&assets_dir).unwrap();
+    let oversize = fs::File::create(assets_dir.join("oversize.bin")).unwrap();
+    oversize.set_len(16 * 1024 * 1024 + 1).unwrap();
+    drop(oversize);
+
+    let list = context::list_skills(&workspace).unwrap();
+    let skills = list["skills"].as_array().unwrap();
+    assert_eq!(skills.len(), 1);
+    assert_eq!(skills[0]["name"], "good");
+    assert_eq!(skills[0]["path"], "skills/good/SKILL.md");
+    assert_eq!(skills[0]["sha256"], digest(b"good"));
+    assert!(list["skipped"].as_array().unwrap().is_empty());
+}
+
+#[test]
 fn context_is_optional_root_only_and_rejects_oversize() {
     let (temp, workspace) = fixture(&[
         ("sub/AGENTS.md", b"nested"),

@@ -129,6 +129,62 @@ mod macos {
     }
 
     #[test]
+    fn mach_lookup_to_user_session_services_is_denied() {
+        let temp = candidate();
+        let sh = shell(temp.path(), "printf ok", 3);
+        assert!(sh.success && sh.stdout == "ok", "{sh:?}");
+
+        let script = r#"
+import ctypes
+
+lib = ctypes.CDLL(None)
+task = ctypes.c_uint32.in_dll(lib, "mach_task_self_").value
+bp = ctypes.c_uint32(0)
+
+lib.task_get_special_port.argtypes = [
+    ctypes.c_uint32,
+    ctypes.c_int,
+    ctypes.POINTER(ctypes.c_uint32),
+]
+lib.task_get_special_port.restype = ctypes.c_int32
+kr = lib.task_get_special_port(task, 4, ctypes.byref(bp))
+assert kr == 0 and bp.value != 0, f"task_get_special_port failed: kr={kr} bp={bp.value}"
+
+lib.bootstrap_look_up.argtypes = [
+    ctypes.c_uint32,
+    ctypes.c_char_p,
+    ctypes.POINTER(ctypes.c_uint32),
+]
+lib.bootstrap_look_up.restype = ctypes.c_int32
+for service in (
+    b"com.apple.pasteboard.1",
+    b"com.apple.coreservices.launchservicesd",
+    b"com.apple.system.logger",
+):
+    sp = ctypes.c_uint32(0)
+    kr = lib.bootstrap_look_up(bp.value, service, ctypes.byref(sp))
+    assert kr != 0 and sp.value == 0, (
+        f"mach-lookup unexpectedly succeeded for {service!r}: kr={kr} sp={sp.value}"
+    )
+
+print("mach-denied")
+"#;
+        let result = verify(
+            &[
+                super::common::python3(),
+                "-I".into(),
+                "-c".into(),
+                script.into(),
+            ],
+            temp.path(),
+            10,
+        )
+        .unwrap();
+        assert!(result.success, "{result:?}");
+        assert_eq!(result.stdout.trim(), "mach-denied");
+    }
+
+    #[test]
     fn timeout_kills_verifier_promptly() {
         let temp = candidate();
         let start = Instant::now();
