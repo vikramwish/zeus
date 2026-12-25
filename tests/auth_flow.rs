@@ -31,11 +31,12 @@ fn now() -> u64 {
         .unwrap()
         .as_secs()
 }
-fn sign(claims: Value) -> String {
+fn sign_with_kid(claims: Value, kid: &str) -> String {
     let key = RsaKeyPair::from_pkcs8(&STANDARD.decode(TEST_KEY).unwrap()).unwrap();
+    let header = json!({"alg": "RS256", "kid": kid});
     let input = format!(
         "{}.{}",
-        URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256","kid":"fixture"}"#),
+        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap()),
         URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap())
     );
     let mut sig = vec![0; key.public().modulus_len()];
@@ -57,6 +58,7 @@ struct FixtureState {
     storage_root: Option<std::path::PathBuf>,
     token_delay: Duration,
     jwks_fetches: usize,
+    kid: String,
     on_refresh_start: Option<std::sync::mpsc::Sender<()>>,
     refresh_gate: Option<std::sync::mpsc::Receiver<()>>,
 }
@@ -217,7 +219,12 @@ impl Fixture {
                                 "identity" => claims["sub"] = json!("subject-b"),
                                 _ => (),
                             }
-                            let mut id = sign(claims);
+                            let kid = if st.kid.is_empty() {
+                                "fixture"
+                            } else {
+                                st.kid.as_str()
+                            };
+                            let mut id = sign_with_kid(claims, kid);
                             if st.fault == "signature" {
                                 let at = id.rfind('.').unwrap() + 1;
                                 id.replace_range(
@@ -234,12 +241,20 @@ impl Fixture {
                         }
                     }
                     "/.well-known/jwks.json" => {
-                        s.lock().unwrap().jwks_fetches += 1;
+                        let kid = {
+                            let mut st = s.lock().unwrap();
+                            st.jwks_fetches += 1;
+                            if st.kid.is_empty() {
+                                "fixture".to_owned()
+                            } else {
+                                st.kid.clone()
+                            }
+                        };
                         let n: Vec<u8> = (0..MODULUS.len())
                             .step_by(2)
                             .map(|i| u8::from_str_radix(&MODULUS[i..i + 2], 16).unwrap())
                             .collect();
-                        json!({"keys":[{"kty":"RSA","use":"sig","alg":"RS256","kid":"fixture","n":URL_SAFE_NO_PAD.encode(n),"e":"AQAB"}]}).to_string()
+                        json!({"keys":[{"kty":"RSA","use":"sig","alg":"RS256","kid":kid,"n":URL_SAFE_NO_PAD.encode(n),"e":"AQAB"}]}).to_string()
                     }
                     "/v1/models" => {
                         let mut s = s.lock().unwrap();
@@ -774,8 +789,12 @@ fn slow_refresh_elects_single_refresher_and_does_not_block_status() {
         );
 
         let status_start = std::time::Instant::now();
-        let _ = status(&store).unwrap();
+        let st = status(&store).unwrap();
         let status_elapsed = status_start.elapsed();
+        assert!(
+            st.signed_in && !st.needs_login,
+            "active refresh lease must report signed_in=true, needs_login=false"
+        );
         assert!(
             status_elapsed < Duration::from_millis(100),
             "status blocked for {status_elapsed:?} during slow refresh"
@@ -793,7 +812,7 @@ fn slow_refresh_elects_single_refresher_and_does_not_block_status() {
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     entries.sort();
-    assert_eq!(entries, vec!["auth.json", "session.lock"]);
+    assert_eq!(entries, vec!["auth.json", "jwks.json", "session.lock"]);
 }
 
 #[test]
@@ -1055,4 +1074,117 @@ fn delayed_login_callback_after_logout_does_not_restore_session() {
     assert!(!saved_str.contains("refresh-initial"));
     let saved: Value = serde_json::from_str(&saved_str).unwrap();
     assert!(saved["credentials"].is_null());
+}
+
+#[test]
+fn jwks_cache_reuses_keys_and_refreshes_on_rotation_or_expiry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap().join("auth");
+    let mock = Fixture::new();
+    let store = AuthStore::for_test(&root, &mock.base, Duration::from_secs(5)).unwrap();
+
+    // First login fetches JWKS once and populates jwks.json with 0o600 permissions and no secrets.
+    mock.login(&store, auth::LoginMode::Continue).unwrap();
+    assert_eq!(mock.state.lock().unwrap().jwks_fetches, 1);
+
+    let jwks_path = root.join("jwks.json");
+    assert_eq!(
+        std::fs::metadata(&jwks_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let jwks_raw = std::fs::read_to_string(&jwks_path).unwrap();
+    for secret in [
+        "access-initial",
+        "refresh-initial",
+        "private@example.test",
+        "subject-a",
+    ] {
+        assert!(!jwks_raw.contains(secret));
+    }
+
+    // Second ID token validation from a fresh AuthStore (cross-process) makes zero JWKS requests.
+    let fresh_store = AuthStore::for_test(&root, &mock.base, Duration::from_secs(5)).unwrap();
+    expire(&root);
+    assert_eq!(
+        auth::access_token(&fresh_store).unwrap().as_str(),
+        "access-rotated"
+    );
+    assert_eq!(mock.state.lock().unwrap().jwks_fetches, 1);
+
+    // Rotated kid triggers a cache refresh and succeeds.
+    mock.state.lock().unwrap().kid = "fixture-v2".into();
+    expire(&root);
+    assert_eq!(
+        auth::access_token(&fresh_store).unwrap().as_str(),
+        "access-rotated"
+    );
+    assert_eq!(mock.state.lock().unwrap().jwks_fetches, 2);
+
+    // Expired TTL triggers a cache refresh and succeeds.
+    let mut cached: Value = serde_json::from_slice(&std::fs::read(&jwks_path).unwrap()).unwrap();
+    cached["fetched_at"] = json!(now().saturating_sub(3601));
+    std::fs::write(&jwks_path, serde_json::to_vec(&cached).unwrap()).unwrap();
+    expire(&root);
+    assert_eq!(
+        auth::access_token(&fresh_store).unwrap().as_str(),
+        "access-rotated"
+    );
+    assert_eq!(mock.state.lock().unwrap().jwks_fetches, 3);
+
+    // Unsafe permissions on jwks.json are rejected fail-closed.
+    std::fs::set_permissions(&jwks_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    expire(&root);
+    assert_eq!(
+        auth::access_token(&fresh_store).unwrap_err(),
+        auth::AuthError::Storage
+    );
+    std::fs::set_permissions(&jwks_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Symlinked jwks.json is also rejected fail-closed.
+    mock.login(&store, auth::LoginMode::Continue).unwrap();
+    let target = tmp.path().join("other-jwks.json");
+    std::fs::write(&target, &jwks_raw).unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::remove_file(&jwks_path).unwrap();
+    std::os::unix::fs::symlink(&target, &jwks_path).unwrap();
+    expire(&root);
+    assert_eq!(
+        auth::access_token(&store).unwrap_err(),
+        auth::AuthError::Storage
+    );
+}
+
+#[test]
+fn status_reports_needs_login_after_refresh_lease_expires() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap().join("auth");
+    let mock = Fixture::new();
+    let store = AuthStore::for_test(&root, &mock.base, Duration::from_secs(5)).unwrap();
+    mock.login(&store, auth::LoginMode::Continue).unwrap();
+
+    let path = root.join("auth.json");
+    let mut v: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+
+    // Active refresh lease reports signed_in=true, needs_login=false.
+    v["credentials"]["refresh_pending"] = json!(true);
+    v["credentials"]["refresh_failed"] = json!(false);
+    v["credentials"]["refresh_started_at"] = json!(now());
+    std::fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
+    let active = status(&store).unwrap();
+    assert!(active.signed_in);
+    assert!(!active.needs_login);
+
+    // Expired refresh lease (crashed refresher) reports signed_in=false, needs_login=true.
+    v["credentials"]["refresh_started_at"] = json!(now().saturating_sub(60));
+    std::fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
+    let expired = status(&store).unwrap();
+    assert!(!expired.signed_in);
+    assert!(expired.needs_login);
+
+    // Legacy refresh_pending without refresh_started_at also reports needs_login=true.
+    v["credentials"]["refresh_started_at"] = Value::Null;
+    std::fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
+    let legacy = status(&store).unwrap();
+    assert!(!legacy.signed_in);
+    assert!(legacy.needs_login);
 }

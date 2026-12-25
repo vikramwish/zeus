@@ -783,6 +783,30 @@ mod tests {
 
     #[test]
     fn supervise_cancels_promptly_with_detached_pipe_holder() {
+        // Isolate the process-wide SIGTERM handler and cancellation flag in a
+        // dedicated test subprocess so parallel unit tests (e.g. MCP dispatch)
+        // never observe this test's signal.
+        const CHILD: &str = "ZEUS_PROCESS_CANCEL_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let result = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "process::tests::supervise_cancels_promptly_with_detached_pipe_holder",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                result.status.success() && stdout.contains("1 passed"),
+                "cancellation subprocess failed (status={:?})\n{stdout}{stderr}",
+                result.status
+            );
+            return;
+        }
         let _lock = SUPERVISE_TEST_LOCK.lock().unwrap();
         let _guard = CancelResetGuard;
         crate::cancel::reset();
