@@ -147,14 +147,19 @@ def verify(screenshots_dir: Path | None) -> None:
                     ucb_log.evaluate(
                         """el => {
                           const lines = (el.textContent || '').split('\\n').filter(Boolean);
-                          while (el.scrollHeight <= el.clientHeight) {
+                          const maxExtraLines = 50;
+                          for (let i = 0; i < maxExtraLines && el.scrollHeight <= el.clientHeight; i += 1) {
                             lines.push(`[audit] trace_entry=${lines.length + 1} arm=Direct -> reward_recorded=false`);
                             el.textContent = lines.join('\\n');
                           }
                         }"""
                     )
-                assert ucb_log.evaluate("el => el.scrollHeight > el.clientHeight"), (
-                    f"{label}: #ucb-log expected vertical overflow"
+                ucb_dims = ucb_log.evaluate(
+                    "el => ({ scrollHeight: el.scrollHeight, clientHeight: el.clientHeight })"
+                )
+                assert ucb_dims["scrollHeight"] > ucb_dims["clientHeight"], (
+                    f"{label}: #ucb-log expected vertical overflow "
+                    f"(scrollHeight={ucb_dims['scrollHeight']}, clientHeight={ucb_dims['clientHeight']})"
                 )
                 ucb_log.evaluate("el => { el.scrollTop = 0; }")
                 ucb_log.focus()
