@@ -629,3 +629,143 @@ fn large_worker_reports_are_bounded_without_losing_audit_evidence() {
         assert_eq!(event["data"]["result"]["text"], originals[i]);
     }
 }
+
+#[test]
+fn worker_audit_events_project_lightweight_summaries_without_messages() {
+    let mut run = Run::new(false);
+    run.next().text(&plan().to_string());
+    let round1 = [run.next(), run.next()];
+    assert_ne!(round1[0].index(), round1[1].index());
+    for request in round1 {
+        let file = if request.index() == 0 {
+            "a.txt"
+        } else {
+            "b.txt"
+        };
+        request.calls(vec![call("read-1", "read_file", json!({"path": file}))]);
+    }
+    let round2 = [run.next(), run.next()];
+    assert_ne!(round2[0].index(), round2[1].index());
+    for request in round2 {
+        let hash = request.result()["sha256"].clone();
+        let file = if request.index() == 0 {
+            "a.txt"
+        } else {
+            "b.txt"
+        };
+        request.calls(vec![call(
+            "edit-1",
+            "edit_file",
+            json!({"path": file, "old_string": "old", "new_string": "new", "expected_sha256": hash}),
+        )]);
+    }
+    let round3 = [run.next(), run.next()];
+    assert_ne!(round3[0].index(), round3[1].index());
+    for request in round3 {
+        assert!(request.result()["written"].is_string());
+        let file = if request.index() == 0 {
+            "a.txt"
+        } else {
+            "b.txt"
+        };
+        request.calls(vec![call("read-2", "read_file", json!({"path": file}))]);
+    }
+    let mut workers = vec![run.next(), run.next()];
+    workers.sort_by_key(Request::index);
+    let alpha_report = format!("ALPHA_REPORT {}", "x".repeat(4096));
+    let beta_report = format!("BETA_REPORT {}", "y".repeat(4096));
+    workers.pop().unwrap().text(&beta_report);
+    workers.pop().unwrap().text(&alpha_report);
+    let integrator = run.next();
+    integrator.text("integrated");
+    let (report, events, path) = run.finish();
+    assert_eq!(report["status"], "unverified");
+    let events_bytes = fs::metadata(path.join("events.jsonl")).unwrap().len();
+    assert!(
+        events_bytes < 50_000,
+        "expected compact events.jsonl without duplicated worker transcripts, got {events_bytes} bytes"
+    );
+    let expected_reports = [alpha_report.as_str(), beta_report.as_str()];
+    let expected_paths = ["a.txt", "b.txt"];
+    let outcomes: Vec<_> = events
+        .iter()
+        .filter(|e| e["kind"] == "worker_outcome")
+        .collect();
+    assert_eq!(outcomes.len(), 2);
+    for outcome in outcomes {
+        let idx = outcome["data"]["index"].as_u64().unwrap() as usize;
+        assert_eq!(outcome["data"]["write_paths"], json!([expected_paths[idx]]));
+        let ok = &outcome["data"]["result"]["Ok"];
+        assert!(
+            ok.is_object(),
+            "expected Ok metadata in worker_outcome: {outcome}"
+        );
+        assert!(
+            ok.get("messages").is_none(),
+            "worker_outcome must omit messages"
+        );
+        assert!(
+            ok.get("text").is_none(),
+            "worker_outcome must omit duplicate text"
+        );
+        assert_eq!(ok["tool_calls"], 3);
+        assert_eq!(ok["text_bytes"], expected_reports[idx].len());
+        assert!(ok["message_count"].as_u64().unwrap() >= 8);
+    }
+    let worker_events: Vec<_> = events.iter().filter(|e| e["kind"] == "worker").collect();
+    assert_eq!(worker_events.len(), 2);
+    for (i, event) in worker_events.iter().enumerate() {
+        assert_eq!(event["data"]["index"], i);
+        let result = &event["data"]["result"];
+        assert!(
+            result.get("messages").is_none(),
+            "worker event must omit messages"
+        );
+        assert_eq!(result["text"], expected_reports[i]);
+        assert_eq!(result["tool_calls"], 3);
+        assert!(result["message_count"].as_u64().unwrap() >= 8);
+    }
+    assert!(events.iter().any(|e| e["kind"] == "model_turn"));
+    assert!(events.iter().any(|e| e["kind"] == "tool_request"));
+    assert!(events.iter().any(|e| e["kind"] == "tool_result"));
+}
+
+#[test]
+fn failed_worker_outcome_records_error_and_compact_sibling_metadata() {
+    let mut run = Run::new(false);
+    run.next().text(&plan().to_string());
+    let mut workers = vec![run.next(), run.next()];
+    workers.sort_by_key(Request::index);
+    let b = workers.pop().unwrap();
+    let a = workers.pop().unwrap();
+    a.reply(json!({"role":"assistant","tool_calls":[{"id":"bad","type":"invalid"}]}));
+    b.calls(vec![call("read", "read_file", json!({"path":"b.txt"}))]);
+    let b = run.next();
+    assert_eq!(b.result()["content"], "old");
+    let sibling_report = "sibling completed cleanly";
+    b.text(sibling_report);
+    let (report, events, _) = run.finish();
+    assert_eq!(report["status"], "infrastructure_error");
+    assert!(events.iter().all(|e| e["kind"] != "worker"));
+    let outcomes: Vec<_> = events
+        .iter()
+        .filter(|e| e["kind"] == "worker_outcome")
+        .collect();
+    assert_eq!(outcomes.len(), 2);
+    let failed = outcomes.iter().find(|e| e["data"]["index"] == 0).unwrap();
+    assert!(
+        failed["data"]["result"]["Err"].is_string(),
+        "failed worker_outcome must retain error string: {failed}"
+    );
+    let sibling = outcomes.iter().find(|e| e["data"]["index"] == 1).unwrap();
+    let ok = &sibling["data"]["result"]["Ok"];
+    assert!(
+        ok.is_object(),
+        "sibling worker_outcome must retain Ok metadata: {sibling}"
+    );
+    assert!(ok.get("messages").is_none());
+    assert!(ok.get("text").is_none());
+    assert_eq!(ok["tool_calls"], 1);
+    assert_eq!(ok["text_bytes"], sibling_report.len());
+    assert!(ok["message_count"].as_u64().unwrap() >= 4);
+}
