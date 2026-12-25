@@ -250,7 +250,7 @@ impl AuthStore {
         };
         let saved = {
             let _lock = store.lock_read()?;
-            if store.open("auth.json")?.is_some() {
+            if store.open("auth.json")?.is_some() && store.open("refresh.lock")?.is_some() {
                 Some(store.load()?)
             } else {
                 None
@@ -267,6 +267,7 @@ impl AuthStore {
                         credentials: None,
                     })?;
                 }
+                let _ = store.open_lock_file("refresh.lock")?;
                 store.load()?
             }
         };
@@ -299,18 +300,35 @@ impl AuthStore {
     }
     fn open_lock_file(&self, name: &str) -> Result<File> {
         self.check_dir()?;
-        let file = from_fd(unsafe {
-            libc::openat(
-                self.dir.as_raw_fd(),
-                cstr(name)?.as_ptr(),
-                libc::O_RDWR
-                    | libc::O_CREAT
-                    | libc::O_NOFOLLOW
-                    | libc::O_NONBLOCK
-                    | libc::O_CLOEXEC,
-                0o600,
-            )
-        })?;
+        let cname = cstr(name)?;
+        let mut attempts = 0;
+        let file = loop {
+            let fd = unsafe {
+                libc::openat(
+                    self.dir.as_raw_fd(),
+                    cname.as_ptr(),
+                    libc::O_RDWR
+                        | libc::O_CREAT
+                        | libc::O_NOFOLLOW
+                        | libc::O_NONBLOCK
+                        | libc::O_CLOEXEC,
+                    0o600 as libc::c_uint,
+                )
+            };
+            if fd >= 0 {
+                break from_fd(fd)?;
+            }
+            let err = std::io::Error::last_os_error().raw_os_error();
+            if err == Some(libc::EINTR) {
+                continue;
+            }
+            if matches!(err, Some(libc::EEXIST | libc::ENOENT)) && attempts < 5 {
+                attempts += 1;
+                std::thread::yield_now();
+                continue;
+            }
+            return Err(AuthError::Storage);
+        };
         safe_file(&file)?;
         Ok(file)
     }
@@ -347,13 +365,19 @@ impl AuthStore {
         let Some(file) = self.open("refresh.lock")? else {
             return Ok(false);
         };
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
-            return Ok(false);
+        loop {
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+                return Ok(false);
+            }
+            let err = std::io::Error::last_os_error().raw_os_error();
+            if err == Some(libc::EINTR) {
+                continue;
+            }
+            if err == Some(libc::EWOULDBLOCK) {
+                return Ok(true);
+            }
+            return Err(AuthError::Storage);
         }
-        if std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK) {
-            return Ok(true);
-        }
-        Err(AuthError::Storage)
     }
     fn load(&self) -> Result<Saved> {
         let file = self.open("auth.json")?.ok_or(AuthError::Storage)?;
@@ -378,7 +402,7 @@ impl AuthStore {
                 self.dir.as_raw_fd(),
                 name.as_ptr(),
                 libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o600,
+                0o600 as libc::c_uint,
             )
         })?;
         let outcome = (|| {
