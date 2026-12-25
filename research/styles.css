@@ -40,6 +40,8 @@
   --radius-sm: 4px;
   --radius-md: 6px;
   --measure: 1320px;
+  --section-strip-height: 56px;
+  --section-strip-gap: 16px;
 }
 
 *,
@@ -50,6 +52,7 @@
 
 html {
   scroll-behavior: smooth;
+  scroll-padding-top: calc(var(--section-strip-height) + var(--section-strip-gap));
   background: var(--night);
 }
 
@@ -725,6 +728,12 @@ main {
   padding-bottom: 0.25rem;
 }
 
+.gantt-scroll:focus-visible {
+  outline: 2px solid var(--bolt);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
+}
+
 .gantt-lanes {
   min-width: 520px;
   display: grid;
@@ -962,6 +971,12 @@ main {
   overflow-y: auto;
 }
 
+.log-box:focus-visible {
+  outline: 2px solid var(--bolt);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
+}
+
 /* ── Lab 4: Field Trials Explorer ─────────────────────────────────────── */
 
 .filter-toolbar {
@@ -1162,6 +1177,16 @@ tbody tr[data-selected='true'] {
 
   .gantt-axis {
     margin-left: 68px;
+  }
+}
+
+@media (max-height: 500px) {
+  :root {
+    --section-strip-height: 0px;
+  }
+
+  .section-strip {
+    position: static;
   }
 }
 

@@ -50,8 +50,9 @@ pub fn digest(bytes: &[u8]) -> String {
     std::str::from_utf8(&out).unwrap_or_default().to_owned()
 }
 fn excluded(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
     matches!(
-        name,
+        lower.as_str(),
         ".git"
             | "node_modules"
             | "target"
@@ -62,7 +63,7 @@ fn excluded(name: &str) -> bool {
             | ".aws"
             | ".hermes"
             | ".native-agent"
-            | ".DS_Store"
+            | ".ds_store"
             | "auth.json"
             | "credentials.json"
             | "id_rsa"
@@ -77,16 +78,16 @@ fn excluded(name: &str) -> bool {
             | ".kube"
             | ".gnupg"
             | ".terraform"
-    ) || name == ".env"
-        || name.starts_with(".env.")
-        || name.ends_with(".pem")
-        || name.ends_with(".key")
-        || name.ends_with(".p12")
-        || name.ends_with(".pfx")
-        || name.ends_with(".jks")
-        || name.ends_with(".keystore")
-        || name.ends_with(".tfstate")
-        || name.ends_with(".tfstate.backup")
+    ) || lower == ".env"
+        || lower.starts_with(".env.")
+        || lower.ends_with(".pem")
+        || lower.ends_with(".key")
+        || lower.ends_with(".p12")
+        || lower.ends_with(".pfx")
+        || lower.ends_with(".jks")
+        || lower.ends_with(".keystore")
+        || lower.ends_with(".tfstate")
+        || lower.ends_with(".tfstate.backup")
 }
 
 /// Conservative content check for credentials in ordinary text files. Matches
@@ -1051,5 +1052,58 @@ mod tests {
         // Short decoys should never trigger false positives.
         let decoy = format!("// {}{}{}123 {}", "sk-", "short AKIA", "123 ", "AIza_short");
         assert_eq!(secret_like(&decoy), None);
+    }
+
+    #[test]
+    fn excluded_matches_ascii_case_insensitively() {
+        for name in [
+            ".ENV",
+            ".Env.local",
+            "Credentials.json",
+            "Auth.json",
+            "ID_RSA",
+            "server.PEM",
+            "api.KEY",
+            ".AWS",
+            ".SSH",
+            ".DS_Store",
+            ".ds_store",
+            ".DS_STORE",
+            "TERRAFORM.TFSTATE.BACKUP",
+        ] {
+            assert!(excluded(name), "{name} should be excluded");
+        }
+        for name in [
+            "app.txt",
+            "README.md",
+            "env_config.rs",
+            "credentials_helper.rs",
+            "pem_parser.rs",
+            "key_store.rs",
+        ] {
+            assert!(!excluded(name), "{name} should not be excluded");
+        }
+    }
+
+    #[test]
+    fn inspect_subdir_skips_mixed_case_excluded_dirs_and_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        fs::create_dir_all(source.join("sub")).unwrap();
+        fs::write(source.join("sub/ok.txt"), "hello").unwrap();
+        let ws = Workspace::snapshot(&source, &tmp.path().join("candidate")).unwrap();
+        // Plant mixed-case excluded entries directly in candidate to test inspect_subdir.
+        fs::create_dir_all(ws.root.join(".AWS")).unwrap();
+        fs::write(ws.root.join(".AWS/config"), "secret").unwrap();
+        fs::write(ws.root.join("sub/.ENV"), "SECRET=1").unwrap();
+
+        let aws_inv = ws.inspect_subdir(".AWS").unwrap();
+        assert!(aws_inv.entries.is_empty());
+        assert_eq!(aws_inv.skipped, vec![".AWS".to_owned()]);
+
+        let sub_inv = ws.inspect_subdir("sub").unwrap();
+        assert_eq!(sub_inv.entries.len(), 1);
+        assert_eq!(sub_inv.entries[0].path, "sub/ok.txt");
+        assert_eq!(sub_inv.skipped, vec!["sub/.ENV".to_owned()]);
     }
 }
