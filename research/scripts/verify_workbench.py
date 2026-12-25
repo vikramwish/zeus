@@ -29,6 +29,214 @@ def serve_repo(directory: Path):
     return server, port
 
 
+def wait_for_scroll_settle(page, timeout_ms: int = 2000) -> None:
+    """Wait until window.scrollY stops changing across animation frames."""
+    page.evaluate(
+        """(timeoutMs) => new Promise((resolve) => {
+          const start = performance.now();
+          let lastY = window.scrollY;
+          let stableFrames = 0;
+          function check() {
+            const curY = window.scrollY;
+            if (Math.abs(curY - lastY) < 0.5) {
+              stableFrames += 1;
+              if (stableFrames >= 4 || performance.now() - start >= timeoutMs) {
+                resolve();
+                return;
+              }
+            } else {
+              stableFrames = 0;
+              lastY = curY;
+            }
+            if (performance.now() - start >= timeoutMs) {
+              resolve();
+              return;
+            }
+            requestAnimationFrame(check);
+          }
+          requestAnimationFrame(check);
+        })""",
+        timeout_ms,
+    )
+
+
+def verify_sticky_strip_accessibility(page, label: str, viewport: dict[str, int]) -> None:
+    """Verify anchor jumps, reverse Shift+Tab focus visibility, scrolled buttons, and short-viewport unsticking."""
+    # 1. Verify --section-strip-height is synced to live .section-strip height
+    strip_metrics = page.evaluate("""() => {
+      const strip = document.querySelector('.section-strip');
+      const rect = strip.getBoundingClientRect();
+      const cssVar = getComputedStyle(document.documentElement).getPropertyValue('--section-strip-height').trim();
+      return { height: Math.ceil(rect.height), cssVar };
+    }""")
+    assert strip_metrics["cssVar"] == f"{strip_metrics['height']}px", (
+        f"{label}: expected --section-strip-height={strip_metrics['height']}px, got {strip_metrics['cssVar']!r}"
+    )
+
+    # 2. Verify hero CTA and all five .strip-link anchor jumps keep .section-strip pinned and reveal .section-num below it
+    page.evaluate("window.scrollTo(0, 0)")
+    wait_for_scroll_settle(page)
+    page.locator(".hero-actions a[href='#scheduler-lab']").click()
+    wait_for_scroll_settle(page)
+    hero_jump_info = page.evaluate("""() => {
+      const strip = document.querySelector('.section-strip').getBoundingClientRect();
+      const kicker = document.querySelector('#scheduler-lab .section-num').getBoundingClientRect();
+      return {
+        stripTop: strip.top,
+        stripBottom: strip.bottom,
+        kickerTop: kicker.top,
+        kickerBottom: kicker.bottom,
+        viewportHeight: window.innerHeight,
+      };
+    }""")
+    assert hero_jump_info["stripTop"] <= 0.5, (
+        f"{label}: hero CTA jump to #scheduler-lab unpinned .section-strip: {hero_jump_info}"
+    )
+    assert hero_jump_info["kickerTop"] >= hero_jump_info["stripBottom"] - 0.5, (
+        f"{label}: hero CTA jump to #scheduler-lab obscured .section-num: {hero_jump_info}"
+    )
+    assert hero_jump_info["kickerBottom"] <= hero_jump_info["viewportHeight"] + 0.5, (
+        f"{label}: hero CTA jump to #scheduler-lab pushed .section-num below viewport: {hero_jump_info}"
+    )
+
+    strip_links = page.locator(".section-strip .strip-link")
+    link_count = strip_links.count()
+    assert link_count == 5, f"{label}: expected 5 .strip-link anchors, found {link_count}"
+    for idx in range(link_count):
+        link = strip_links.nth(idx)
+        href = link.get_attribute("href")
+        assert href and href.startswith("#"), f"{label}: unexpected .strip-link href {href!r}"
+        link.click()
+        wait_for_scroll_settle(page)
+        jump_info = page.evaluate(
+            """(selector) => {
+              const strip = document.querySelector('.section-strip').getBoundingClientRect();
+              const section = document.querySelector(selector);
+              const kicker = section.querySelector('.section-num').getBoundingClientRect();
+              return {
+                stripTop: strip.top,
+                stripBottom: strip.bottom,
+                kickerTop: kicker.top,
+                kickerBottom: kicker.bottom,
+                viewportHeight: window.innerHeight,
+              };
+            }""",
+            href,
+        )
+        assert jump_info["stripTop"] <= 0.5, (
+            f"{label}: anchor jump {href} unpinned .section-strip: {jump_info}"
+        )
+        assert jump_info["kickerTop"] >= jump_info["stripBottom"] - 0.5, (
+            f"{label}: anchor jump {href} obscured .section-num: {jump_info}"
+        )
+        assert jump_info["kickerBottom"] <= jump_info["viewportHeight"] + 0.5, (
+            f"{label}: anchor jump {href} pushed .section-num below viewport: {jump_info}"
+        )
+
+    # 3. Verify reverse Shift+Tab from #plate-svg-link through #trials-tbody tr and Lab 03 UCB1 buttons
+    page.locator("#plate-svg-link").scroll_into_view_if_needed()
+    wait_for_scroll_settle(page)
+    page.locator("#plate-svg-link").focus()
+    wait_for_scroll_settle(page)
+
+    seen_trial_rows: set[str] = set()
+    seen_ucb_buttons: set[str] = set()
+    target_ucb_ids = {"ucb-btn-infra", "ucb-btn-fail", "ucb-btn-pass"}
+
+    for _ in range(80):
+        page.keyboard.press("Shift+Tab")
+        wait_for_scroll_settle(page, timeout_ms=800)
+        focus_info = page.evaluate("""() => {
+          const el = document.activeElement;
+          if (!el || el === document.body) return null;
+          const strip = document.querySelector('.section-strip');
+          const stripRect = strip.getBoundingClientRect();
+          const rect = el.getBoundingClientRect();
+          return {
+            tag: el.tagName.toLowerCase(),
+            id: el.id || '',
+            trialId: el.closest('tr[data-trial-id]')?.dataset.trialId || '',
+            inStrip: strip.contains(el),
+            top: rect.top,
+            bottom: rect.bottom,
+            height: rect.height,
+            stripBottom: stripRect.bottom,
+            stripPosition: getComputedStyle(strip).position,
+          };
+        }""")
+        assert focus_info is not None, f"{label}: lost focus during reverse Shift+Tab"
+        if not focus_info["inStrip"] and focus_info["stripPosition"] == "sticky":
+            assert focus_info["top"] >= focus_info["stripBottom"] - 0.5, (
+                f"{label}: focused element obscured by .section-strip during Shift+Tab: {focus_info}"
+            )
+        if focus_info["trialId"]:
+            seen_trial_rows.add(focus_info["trialId"])
+        if focus_info["id"] in target_ucb_ids:
+            seen_ucb_buttons.add(focus_info["id"])
+            exposed_height = focus_info["bottom"] - max(focus_info["top"], focus_info["stripBottom"])
+            assert exposed_height >= 24.0, (
+                f"{label}: #{focus_info['id']} exposed height {exposed_height:.1f}px < 24px: {focus_info}"
+            )
+        if seen_ucb_buttons == target_ucb_ids:
+            break
+
+    assert len(seen_trial_rows) == 14, (
+        f"{label}: expected to traverse all 14 #trials-tbody rows via Shift+Tab, saw {len(seen_trial_rows)}"
+    )
+    assert seen_ucb_buttons == target_ucb_ids, (
+        f"{label}: did not reach all UCB1 buttons via Shift+Tab, saw {seen_ucb_buttons}"
+    )
+
+    # 4. Verify scrolled visibility & >= 24px target size on UCB1 buttons
+    for btn_id in ("ucb-btn-pass", "ucb-btn-fail", "ucb-btn-infra"):
+        page.locator(f"#{btn_id}").scroll_into_view_if_needed()
+        wait_for_scroll_settle(page)
+        btn_info = page.evaluate(
+            """(id) => {
+              const strip = document.querySelector('.section-strip').getBoundingClientRect();
+              const rect = document.getElementById(id).getBoundingClientRect();
+              const exposedHeight = Math.max(0, rect.bottom - Math.max(rect.top, strip.bottom));
+              return { top: rect.top, bottom: rect.bottom, width: rect.width, height: rect.height, stripBottom: strip.bottom, exposedHeight };
+            }""",
+            btn_id,
+        )
+        assert btn_info["top"] >= btn_info["stripBottom"] - 0.5, (
+            f"{label}: #{btn_id} obscured by .section-strip after scroll: {btn_info}"
+        )
+        assert btn_info["width"] >= 24.0 and btn_info["exposedHeight"] >= 24.0, (
+            f"{label}: #{btn_id} target size < 24x24px: {btn_info}"
+        )
+
+    # 5. Verify short viewport (max-height: 500px) unsticks .section-strip and sets --section-strip-height: 0px
+    page.set_viewport_size({"width": viewport["width"], "height": 480})
+    page.wait_for_timeout(100)
+    short_info = page.evaluate("""() => {
+      const strip = document.querySelector('.section-strip');
+      return {
+        position: getComputedStyle(strip).position,
+        cssVar: getComputedStyle(document.documentElement).getPropertyValue('--section-strip-height').trim(),
+      };
+    }""")
+    assert short_info["position"] == "static", f"{label}: expected static .section-strip at height 480px: {short_info}"
+    assert short_info["cssVar"] == "0px", f"{label}: expected --section-strip-height=0px at height 480px: {short_info}"
+
+    # Restore viewport and confirm sticky offset recovers
+    page.set_viewport_size(viewport)
+    page.wait_for_timeout(100)
+    restored_info = page.evaluate("""() => {
+      const strip = document.querySelector('.section-strip');
+      return {
+        position: getComputedStyle(strip).position,
+        height: Math.ceil(strip.getBoundingClientRect().height),
+        cssVar: getComputedStyle(document.documentElement).getPropertyValue('--section-strip-height').trim(),
+      };
+    }""")
+    assert restored_info["position"] == "sticky", f"{label}: expected sticky .section-strip after restore: {restored_info}"
+    assert restored_info["cssVar"] == f"{restored_info['height']}px", (
+        f"{label}: expected restored --section-strip-height={restored_info['height']}px, got {restored_info['cssVar']!r}"
+    )
+
+
 def verify(screenshots_dir: Path | None) -> None:
     server, port = serve_repo(ROOT)
     url = f"http://127.0.0.1:{port}/research/index.html"
@@ -303,6 +511,9 @@ def verify(screenshots_dir: Path | None) -> None:
 
                 page.locator("[data-plate-id='fig1']").click()
                 assert_plate_tab_state(0)
+
+                # Sticky strip scroll padding, anchor jumps, reverse Shift+Tab, and short-viewport unsticking
+                verify_sticky_strip_accessibility(page, label, viewport)
 
                 if screenshots_dir is not None:
                     screenshots_dir.mkdir(parents=True, exist_ok=True)
