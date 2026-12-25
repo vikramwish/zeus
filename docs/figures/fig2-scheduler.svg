@@ -7,13 +7,13 @@
 <rect x="36.0" y="30.0" width="64.0" height="24.0" rx="4" fill="#D93B21" stroke="none" stroke-width="0" />
 <text x="68.0" y="46.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#FFFFFF" font-weight="bold" text-anchor="middle" font-style="normal" letter-spacing="1.4" >FIG. 2</text>
 <text x="114.0" y="49.0" font-family="'Iowan Old Style', 'Charter', 'Palatino Linotype', Palatino, Georgia, serif" font-size="21.5" fill="#15181E" font-weight="bold" text-anchor="start" font-style="normal" letter-spacing="0" >Work-Conserving FIFO Admission vs. Batch Barriers</text>
-<text x="1164.0" y="46.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" fill="#7D838E" font-weight="normal" text-anchor="end" font-style="normal" letter-spacing="1.3" >ZEUS · TECHNICAL REPORT TR-01</text>
+<text x="1164.0" y="46.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" fill="#565C66" font-weight="normal" text-anchor="end" font-style="normal" letter-spacing="1.3" >ZEUS · TECHNICAL REPORT TR-01</text>
 <line x1="36.0" y1="66.0" x2="1164.0" y2="66.0" stroke="#15181E" stroke-width="1.2" />
 <line x1="36.0" y1="69.5" x2="1164.0" y2="69.5" stroke="#D4CCBA" stroke-width="0.7" />
 <rect x="36.0" y="92.0" width="1128.0" height="206.0" rx="8" fill="#FFFFFF" stroke="#D4CCBA" stroke-width="1" filter="url(#shadow-card)"/>
 <text x="56.0" y="124.0" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="18" fill="#15181E" font-weight="bold" text-anchor="start" font-style="normal" letter-spacing="0" >(a) Synchronous Batch Barrier</text>
 <rect x="844.0" y="108.0" width="148.0" height="26.0" rx="13.0" fill="#ECE7DA" stroke="#D4CCBA" stroke-width="1" /><text x="918.0" y="124.7" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" fill="#525760" font-weight="bold" text-anchor="middle" font-style="normal" letter-spacing="0.6" >MAKESPAN: 17 u</text>
-<rect x="1004.0" y="108.0" width="142.0" height="26.0" rx="13.0" fill="#FCF5E8" stroke="#B5760D" stroke-width="1" /><text x="1075.0" y="124.7" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" fill="#B5760D" font-weight="bold" text-anchor="middle" font-style="normal" letter-spacing="0.6" >IDLE: 22 slot-u</text>
+<rect x="1004.0" y="108.0" width="142.0" height="26.0" rx="13.0" fill="#FCF5E8" stroke="#B5760D" stroke-width="1" /><text x="1075.0" y="124.7" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" fill="#8F5706" font-weight="bold" text-anchor="middle" font-style="normal" letter-spacing="0.6" >IDLE: 22 slot-u</text>
 <text x="170.0" y="172.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#525760" font-weight="bold" text-anchor="end" font-style="normal" letter-spacing="0.4" >Worker 1</text>
 <rect x="188.0" y="150.0" width="828.0" height="34.0" rx="4" fill="#FAF9F6" stroke="#EAE4D5" stroke-width="0.8" />
 <rect x="188.0" y="150.0" width="782.0" height="34.0" rx="4" fill="url(#hatch-amber)" stroke="none" stroke-width="0" />
@@ -38,30 +38,30 @@
 <rect x="787.5" y="151.0" width="181.0" height="32.0" rx="5" fill="#FFFFFF" stroke="#525760" stroke-width="1.3" />
 <text x="878.0" y="171.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#15181E" font-weight="bold" text-anchor="middle" font-style="normal" letter-spacing="0.1" >T6 (4u)</text>
 <line x1="556.0" y1="142.0" x2="556.0" y2="277.0" stroke="#D93B21" stroke-width="1.6" stroke-dasharray="4 3"/>
-<text x="556.0" y="138.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" fill="#D93B21" font-weight="bold" text-anchor="middle" font-style="normal" letter-spacing="0.4" >barrier</text>
+<text x="556.0" y="138.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" fill="#B82D16" font-weight="bold" text-anchor="middle" font-style="normal" letter-spacing="0.4" >barrier</text>
 <line x1="786.0" y1="142.0" x2="786.0" y2="277.0" stroke="#D93B21" stroke-width="1.6" stroke-dasharray="4 3"/>
-<text x="786.0" y="138.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" fill="#D93B21" font-weight="bold" text-anchor="middle" font-style="normal" letter-spacing="0.4" >barrier</text>
+<text x="786.0" y="138.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" fill="#B82D16" font-weight="bold" text-anchor="middle" font-style="normal" letter-spacing="0.4" >barrier</text>
 <line x1="188.0" y1="285.0" x2="1016.0" y2="285.0" stroke="#D4CCBA" stroke-width="1" />
 <line x1="188.0" y1="285.0" x2="188.0" y2="290.0" stroke="#D4CCBA" stroke-width="1" />
-<text x="188.0" y="303.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#7D838E" font-weight="normal" text-anchor="middle" font-style="normal" letter-spacing="0.4" >0</text>
+<text x="188.0" y="303.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#565C66" font-weight="normal" text-anchor="middle" font-style="normal" letter-spacing="0.4" >0</text>
 <line x1="280.0" y1="285.0" x2="280.0" y2="290.0" stroke="#D4CCBA" stroke-width="1" />
-<text x="280.0" y="303.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#7D838E" font-weight="normal" text-anchor="middle" font-style="normal" letter-spacing="0.4" >2</text>
+<text x="280.0" y="303.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#565C66" font-weight="normal" text-anchor="middle" font-style="normal" letter-spacing="0.4" >2</text>
 <line x1="372.0" y1="285.0" x2="372.0" y2="290.0" stroke="#D4CCBA" stroke-width="1" />
-<text x="372.0" y="303.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#7D838E" font-weight="normal" text-anchor="middle" font-style="normal" letter-spacing="0.4" >4</text>
+<text x="372.0" y="303.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#565C66" font-weight="normal" text-anchor="middle" font-style="normal" letter-spacing="0.4" >4</text>
 <line x1="464.0" y1="285.0" x2="464.0" y2="290.0" stroke="#D4CCBA" stroke-width="1" />
-<text x="464.0" y="303.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#7D838E" font-weight="normal" text-anchor="middle" font-style="normal" letter-spacing="0.4" >6</text>
+<text x="464.0" y="303.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#565C66" font-weight="normal" text-anchor="middle" font-style="normal" letter-spacing="0.4" >6</text>
 <line x1="556.0" y1="285.0" x2="556.0" y2="290.0" stroke="#D4CCBA" stroke-width="1" />
-<text x="556.0" y="303.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#7D838E" font-weight="normal" text-anchor="middle" font-style="normal" letter-spacing="0.4" >8</text>
+<text x="556.0" y="303.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#565C66" font-weight="normal" text-anchor="middle" font-style="normal" letter-spacing="0.4" >8</text>
 <line x1="648.0" y1="285.0" x2="648.0" y2="290.0" stroke="#D4CCBA" stroke-width="1" />
-<text x="648.0" y="303.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#7D838E" font-weight="normal" text-anchor="middle" font-style="normal" letter-spacing="0.4" >10</text>
+<text x="648.0" y="303.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#565C66" font-weight="normal" text-anchor="middle" font-style="normal" letter-spacing="0.4" >10</text>
 <line x1="740.0" y1="285.0" x2="740.0" y2="290.0" stroke="#D4CCBA" stroke-width="1" />
-<text x="740.0" y="303.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#7D838E" font-weight="normal" text-anchor="middle" font-style="normal" letter-spacing="0.4" >12</text>
+<text x="740.0" y="303.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#565C66" font-weight="normal" text-anchor="middle" font-style="normal" letter-spacing="0.4" >12</text>
 <line x1="832.0" y1="285.0" x2="832.0" y2="290.0" stroke="#D4CCBA" stroke-width="1" />
-<text x="832.0" y="303.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#7D838E" font-weight="normal" text-anchor="middle" font-style="normal" letter-spacing="0.4" >14</text>
+<text x="832.0" y="303.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#565C66" font-weight="normal" text-anchor="middle" font-style="normal" letter-spacing="0.4" >14</text>
 <line x1="924.0" y1="285.0" x2="924.0" y2="290.0" stroke="#D4CCBA" stroke-width="1" />
-<text x="924.0" y="303.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#7D838E" font-weight="normal" text-anchor="middle" font-style="normal" letter-spacing="0.4" >16</text>
+<text x="924.0" y="303.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#565C66" font-weight="normal" text-anchor="middle" font-style="normal" letter-spacing="0.4" >16</text>
 <line x1="1016.0" y1="285.0" x2="1016.0" y2="290.0" stroke="#D4CCBA" stroke-width="1" />
-<text x="1016.0" y="303.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#7D838E" font-weight="normal" text-anchor="middle" font-style="normal" letter-spacing="0.4" >18</text>
+<text x="1016.0" y="303.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#565C66" font-weight="normal" text-anchor="middle" font-style="normal" letter-spacing="0.4" >18</text>
 <rect x="36.0" y="322.0" width="1128.0" height="206.0" rx="8" fill="#FFFFFF" stroke="#D4CCBA" stroke-width="1" filter="url(#shadow-card)"/>
 <text x="56.0" y="354.0" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="18" fill="#15181E" font-weight="bold" text-anchor="start" font-style="normal" letter-spacing="0" >(b) Zeus Work-Conserving FIFO (agent::run_tasks)</text>
 <rect x="816.0" y="338.0" width="176.0" height="26.0" rx="13.0" fill="#EEF6F3" stroke="#156654" stroke-width="1" /><text x="904.0" y="354.7" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" fill="#156654" font-weight="bold" text-anchor="middle" font-style="normal" letter-spacing="0.6" >MAKESPAN: 12 u (-29%)</text>
@@ -91,25 +91,25 @@
 <text x="648.0" y="401.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#FFFFFF" font-weight="bold" text-anchor="middle" font-style="normal" letter-spacing="0.1" >T6 (4u)</text>
 <line x1="188.0" y1="515.0" x2="1016.0" y2="515.0" stroke="#D4CCBA" stroke-width="1" />
 <line x1="188.0" y1="515.0" x2="188.0" y2="520.0" stroke="#D4CCBA" stroke-width="1" />
-<text x="188.0" y="533.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#7D838E" font-weight="normal" text-anchor="middle" font-style="normal" letter-spacing="0.4" >0</text>
+<text x="188.0" y="533.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#565C66" font-weight="normal" text-anchor="middle" font-style="normal" letter-spacing="0.4" >0</text>
 <line x1="280.0" y1="515.0" x2="280.0" y2="520.0" stroke="#D4CCBA" stroke-width="1" />
-<text x="280.0" y="533.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#7D838E" font-weight="normal" text-anchor="middle" font-style="normal" letter-spacing="0.4" >2</text>
+<text x="280.0" y="533.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#565C66" font-weight="normal" text-anchor="middle" font-style="normal" letter-spacing="0.4" >2</text>
 <line x1="372.0" y1="515.0" x2="372.0" y2="520.0" stroke="#D4CCBA" stroke-width="1" />
-<text x="372.0" y="533.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#7D838E" font-weight="normal" text-anchor="middle" font-style="normal" letter-spacing="0.4" >4</text>
+<text x="372.0" y="533.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#565C66" font-weight="normal" text-anchor="middle" font-style="normal" letter-spacing="0.4" >4</text>
 <line x1="464.0" y1="515.0" x2="464.0" y2="520.0" stroke="#D4CCBA" stroke-width="1" />
-<text x="464.0" y="533.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#7D838E" font-weight="normal" text-anchor="middle" font-style="normal" letter-spacing="0.4" >6</text>
+<text x="464.0" y="533.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#565C66" font-weight="normal" text-anchor="middle" font-style="normal" letter-spacing="0.4" >6</text>
 <line x1="556.0" y1="515.0" x2="556.0" y2="520.0" stroke="#D4CCBA" stroke-width="1" />
-<text x="556.0" y="533.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#7D838E" font-weight="normal" text-anchor="middle" font-style="normal" letter-spacing="0.4" >8</text>
+<text x="556.0" y="533.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#565C66" font-weight="normal" text-anchor="middle" font-style="normal" letter-spacing="0.4" >8</text>
 <line x1="648.0" y1="515.0" x2="648.0" y2="520.0" stroke="#D4CCBA" stroke-width="1" />
-<text x="648.0" y="533.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#7D838E" font-weight="normal" text-anchor="middle" font-style="normal" letter-spacing="0.4" >10</text>
+<text x="648.0" y="533.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#565C66" font-weight="normal" text-anchor="middle" font-style="normal" letter-spacing="0.4" >10</text>
 <line x1="740.0" y1="515.0" x2="740.0" y2="520.0" stroke="#D4CCBA" stroke-width="1" />
-<text x="740.0" y="533.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#7D838E" font-weight="normal" text-anchor="middle" font-style="normal" letter-spacing="0.4" >12</text>
+<text x="740.0" y="533.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#565C66" font-weight="normal" text-anchor="middle" font-style="normal" letter-spacing="0.4" >12</text>
 <line x1="832.0" y1="515.0" x2="832.0" y2="520.0" stroke="#D4CCBA" stroke-width="1" />
-<text x="832.0" y="533.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#7D838E" font-weight="normal" text-anchor="middle" font-style="normal" letter-spacing="0.4" >14</text>
+<text x="832.0" y="533.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#565C66" font-weight="normal" text-anchor="middle" font-style="normal" letter-spacing="0.4" >14</text>
 <line x1="924.0" y1="515.0" x2="924.0" y2="520.0" stroke="#D4CCBA" stroke-width="1" />
-<text x="924.0" y="533.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#7D838E" font-weight="normal" text-anchor="middle" font-style="normal" letter-spacing="0.4" >16</text>
+<text x="924.0" y="533.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#565C66" font-weight="normal" text-anchor="middle" font-style="normal" letter-spacing="0.4" >16</text>
 <line x1="1016.0" y1="515.0" x2="1016.0" y2="520.0" stroke="#D4CCBA" stroke-width="1" />
-<text x="1016.0" y="533.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#7D838E" font-weight="normal" text-anchor="middle" font-style="normal" letter-spacing="0.4" >18</text>
+<text x="1016.0" y="533.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#565C66" font-weight="normal" text-anchor="middle" font-style="normal" letter-spacing="0.4" >18</text>
 <rect x="36.0" y="548.0" width="1128.0" height="56.0" rx="8" fill="#FFFFFF" stroke="#D4CCBA" stroke-width="1" />
 <rect x="52.0" y="568.0" width="20.0" height="14.0" rx="2" fill="url(#hatch-amber)" stroke="#B5760D" stroke-width="0.8" />
 <text x="80.0" y="579.0" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#525760" font-weight="500" text-anchor="start" font-style="normal" letter-spacing="0" >Idle slot capacity</text>
