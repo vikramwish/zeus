@@ -65,6 +65,8 @@ pub struct AuthStore {
 struct Saved {
     host_id: String,
     #[serde(default)]
+    generation: u64,
+    #[serde(default)]
     registration: Option<Registration>,
     #[serde(default)]
     credentials: Option<Credentials>,
@@ -85,6 +87,8 @@ struct Credentials {
     nonce: String,
     #[serde(default)]
     refresh_pending: bool,
+    #[serde(default)]
+    refresh_failed: bool,
 }
 /// Contains no tokens, email, subject, client ID, or host identifier.
 #[derive(Debug, Serialize)]
@@ -263,6 +267,7 @@ impl AuthStore {
                 if store.open("auth.json")?.is_none() {
                     store.save(&Saved {
                         host_id: host_id()?,
+                        generation: 0,
                         registration: None,
                         credentials: None,
                     })?;
@@ -709,6 +714,7 @@ fn credentials(
         earliest_refresh_at,
         nonce,
         refresh_pending: false,
+        refresh_failed: false,
     })
 }
 fn opaque_token(s: &str) -> bool {
@@ -722,10 +728,11 @@ fn issued_client(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 fn summary(saved: &Saved, refresh_active: bool) -> AuthStatus {
-    let usable = saved
-        .credentials
-        .as_ref()
-        .is_some_and(|c| (!c.refresh_pending || refresh_active) && subscription(&c.scopes).is_ok());
+    let usable = saved.credentials.as_ref().is_some_and(|c| {
+        !c.refresh_failed
+            && (!c.refresh_pending || refresh_active)
+            && subscription(&c.scopes).is_ok()
+    });
     AuthStatus {
         signed_in: usable,
         needs_login: !usable,
@@ -760,6 +767,7 @@ pub fn logout(store: &AuthStore) -> Result<()> {
     let _lock = store.lock_write()?;
     let mut saved = store.load()?;
     saved.credentials = None;
+    saved.generation = saved.generation.wrapping_add(1);
     store.save(&saved)
 }
 
@@ -885,7 +893,7 @@ pub fn login<F>(store: &AuthStore, mode: LoginMode, present: F) -> Result<AuthSt
 where
     F: FnOnce(&str) -> Result<()>,
 {
-    let (host_id, registered) = {
+    let (host_id, registered, snapshot_generation) = {
         let _lock = store.lock_read()?;
         let saved = store.load()?;
         let registered = if mode == LoginMode::Continue {
@@ -893,7 +901,7 @@ where
         } else {
             None
         };
-        (saved.host_id, registered)
+        (saved.host_id, registered, saved.generation)
     };
     let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|_| AuthError::Callback)?;
     listener
@@ -966,6 +974,9 @@ where
     let tokens = credentials(reply, nonce, None)?;
     let _lock = store.lock_write()?;
     let mut saved = store.load()?;
+    if saved.generation != snapshot_generation && saved.credentials.is_none() {
+        return Err(AuthError::SignedOut);
+    }
     if mode == LoginMode::Continue {
         if let Some(existing) = &saved.registration {
             if existing.client_id != client || existing.subject != claims.sub {
@@ -978,6 +989,7 @@ where
         subject: claims.sub,
     });
     saved.credentials = Some(tokens);
+    saved.generation = saved.generation.wrapping_add(1);
     store.save(&saved)?;
     Ok(summary(&saved, false))
 }
@@ -1037,6 +1049,9 @@ pub fn access_token(store: &AuthStore) -> Result<AccessToken> {
         let saved = store.load()?;
         let c = saved.credentials.as_ref().ok_or(AuthError::SignedOut)?;
         subscription(&c.scopes)?;
+        if c.refresh_failed {
+            return Err(AuthError::Reauthorize);
+        }
         let time = now()?;
         if !c.refresh_pending
             && (c.expires_at > time.saturating_add(60)
@@ -1050,12 +1065,12 @@ pub fn access_token(store: &AuthStore) -> Result<AccessToken> {
     }
     // Strict lock order: always acquire refresh.lock before session.lock.
     let _refresh_lock = store.lock_refresh()?;
-    let (registration, pending_creds) = {
+    let (claimed_generation, registration, pending_creds) = {
         let _lock = store.lock_write()?;
         let mut saved = store.load()?;
         let c = saved.credentials.as_mut().ok_or(AuthError::SignedOut)?;
         subscription(&c.scopes)?;
-        if c.refresh_pending {
+        if c.refresh_failed || c.refresh_pending {
             return Err(AuthError::Reauthorize);
         }
         let time = now()?;
@@ -1072,9 +1087,12 @@ pub fn access_token(store: &AuthStore) -> Result<AccessToken> {
         // network outcome, invalid replacement, or failed final write must never
         // cause reuse of the previous refresh token. Recovery is explicit login.
         c.refresh_pending = true;
+        c.refresh_failed = false;
+        saved.generation = saved.generation.wrapping_add(1);
+        let claimed_generation = saved.generation;
         let pending_creds = c.clone();
         store.save(&saved)?;
-        (registration, pending_creds)
+        (claimed_generation, registration, pending_creds)
     };
     let reply: TokenResponse = response(store.agent.post(&store.endpoint(TOKEN)).send_form(&[
         ("grant_type", "refresh_token"),
@@ -1106,11 +1124,11 @@ pub fn access_token(store: &AuthStore) -> Result<AccessToken> {
         .credentials
         .as_ref()
         .is_some_and(|c| c.refresh_pending && c.refresh_token == pending_creds.refresh_token);
-    if !same_registration || !same_pending {
+    if saved.generation != claimed_generation || !same_registration || !same_pending {
         // A concurrent logout or login replaced the session; do not overwrite it.
         if let Some(c) = saved.credentials.as_ref() {
             subscription(&c.scopes)?;
-            if c.refresh_pending {
+            if c.refresh_failed || c.refresh_pending {
                 return Err(AuthError::Reauthorize);
             }
             let time = now()?;
@@ -1125,6 +1143,7 @@ pub fn access_token(store: &AuthStore) -> Result<AccessToken> {
     }
     let token = AccessToken(replacement.access_token.clone());
     saved.credentials = Some(replacement);
+    saved.generation = saved.generation.wrapping_add(1);
     store.save(&saved)?;
     Ok(token)
 }

@@ -62,7 +62,9 @@ struct FixtureState {
     jwks_requests: usize,
     kid: String,
     refresh_delay: Duration,
+    token_delay: Duration,
     refresh_entered: Option<std::sync::mpsc::Sender<()>>,
+    refresh_gate: Option<std::sync::mpsc::Receiver<()>>,
 }
 struct Fixture {
     base: String,
@@ -141,22 +143,40 @@ impl Fixture {
             let form: HashMap<String, String> = url::form_urlencoded::parse(&body)
                 .map(|(k, v)| (k.into_owned(), v.into_owned()))
                 .collect();
-            if form.get("grant_type").map(String::as_str) == Some("refresh_token") {
-                let (delay, entered, nonce) = {
-                    let mut s = state.lock().unwrap();
-                    (
-                        s.refresh_delay,
-                        s.refresh_entered.take(),
-                        s.authorize.get("nonce").cloned(),
-                    )
+            let is_refresh = form.get("grant_type").map(String::as_str) == Some("refresh_token");
+            let (delay, entered, gate, nonce) = {
+                let mut s = state.lock().unwrap();
+                let delay = if is_refresh {
+                    s.refresh_delay.max(s.token_delay)
+                } else {
+                    s.token_delay
                 };
-                pre_sleep_nonce = nonce;
-                if let Some(tx) = entered {
-                    let _ = tx.send(());
-                }
-                if !delay.is_zero() {
-                    std::thread::sleep(delay);
-                }
+                let entered = if is_refresh {
+                    s.refresh_entered.take()
+                } else {
+                    None
+                };
+                let gate = if is_refresh {
+                    s.refresh_gate.take()
+                } else {
+                    None
+                };
+                let nonce = if is_refresh {
+                    s.authorize.get("nonce").cloned()
+                } else {
+                    None
+                };
+                (delay, entered, gate, nonce)
+            };
+            pre_sleep_nonce = nonce;
+            if let Some(tx) = entered {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = gate {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
             }
         }
         let mut s = state.lock().unwrap();
@@ -1047,4 +1067,403 @@ fn concurrency_benchmark_measures_latency_and_zero_busy_under_load() {
         max_status < Duration::from_millis(100),
         "expected all status calls under 100ms, got max {max_status:?}"
     );
+}
+
+fn try_exclusive_session_lock(root: &std::path::Path) -> bool {
+    use std::os::unix::io::AsRawFd;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(root.join("session.lock"))
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_millis(50);
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn status_and_access_token_succeed_during_slow_login_callback() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap().join("auth");
+    let mock = Fixture::new();
+    let store = AuthStore::for_test(&root, &mock.base, Duration::from_secs(10)).unwrap();
+    mock.login(&store, auth::LoginMode::Continue).unwrap();
+
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let login_handle = scope.spawn(|| {
+            let mut browser = None;
+            let res = auth::login(&store, auth::LoginMode::Continue, |url| {
+                let url = url.to_owned();
+                let _ = started_tx.send(());
+                browser = Some(std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(3));
+                    let _ = ureq::AgentBuilder::new()
+                        .try_proxy_from_env(false)
+                        .timeout(Duration::from_secs(5))
+                        .build()
+                        .get(&url)
+                        .call();
+                }));
+                Ok(())
+            });
+            if let Some(browser) = browser {
+                browser.join().unwrap();
+            }
+            res
+        });
+
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+
+        assert!(
+            try_exclusive_session_lock(&root),
+            "session.lock must not be held during login callback wait"
+        );
+
+        let status_start = std::time::Instant::now();
+        let st = status(&store).unwrap();
+        let status_elapsed = status_start.elapsed();
+        assert!(st.signed_in);
+        assert!(
+            status_elapsed < Duration::from_millis(100),
+            "status took {status_elapsed:?} during login callback"
+        );
+
+        let token_start = std::time::Instant::now();
+        let tok = auth::access_token(&store).unwrap();
+        let token_elapsed = token_start.elapsed();
+        assert_eq!(tok.as_str(), "access-initial");
+        assert!(
+            token_elapsed < Duration::from_millis(100),
+            "access_token took {token_elapsed:?} during login callback"
+        );
+
+        let login_status = login_handle.join().unwrap().unwrap();
+        assert!(login_status.signed_in);
+    });
+}
+
+#[test]
+fn slow_refresh_elects_single_refresher_and_does_not_block_status() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap().join("auth");
+    let mock = Fixture::new();
+    let store = AuthStore::for_test(&root, &mock.base, Duration::from_secs(10)).unwrap();
+    mock.login(&store, auth::LoginMode::Continue).unwrap();
+    expire(&root);
+
+    let (refresh_started_tx, refresh_started_rx) = std::sync::mpsc::channel();
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.token_delay = Duration::from_secs(3);
+        st.refresh_entered = Some(refresh_started_tx);
+    }
+
+    let barrier = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            handles.push(scope.spawn(|| {
+                barrier.wait();
+                auth::access_token(&store)
+            }));
+        }
+
+        refresh_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+
+        assert!(
+            try_exclusive_session_lock(&root),
+            "session.lock must not be held during token refresh network I/O"
+        );
+
+        let status_start = std::time::Instant::now();
+        let st = status(&store).unwrap();
+        let status_elapsed = status_start.elapsed();
+        assert!(st.signed_in);
+        assert!(!st.needs_login);
+        assert!(
+            status_elapsed < Duration::from_millis(100),
+            "status blocked for {status_elapsed:?} during slow refresh"
+        );
+
+        for handle in handles {
+            let tok = handle.join().unwrap().unwrap();
+            assert_eq!(tok.as_str(), "access-rotated");
+        }
+    });
+
+    assert_eq!(mock.state.lock().unwrap().grants.len(), 2);
+    let mut entries: Vec<String> = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    entries.sort();
+    assert_eq!(
+        entries,
+        vec!["auth.json", "jwks.json", "refresh.lock", "session.lock"]
+    );
+}
+
+#[test]
+fn concurrent_logout_during_inflight_refresh_aborts_stale_commit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap().join("auth");
+    let mock = Fixture::new();
+    let store = AuthStore::for_test(&root, &mock.base, Duration::from_secs(10)).unwrap();
+    mock.login(&store, auth::LoginMode::Continue).unwrap();
+    expire(&root);
+
+    let (refresh_started_tx, refresh_started_rx) = std::sync::mpsc::channel();
+    let (release_refresh_tx, release_refresh_rx) = std::sync::mpsc::channel();
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.refresh_entered = Some(refresh_started_tx);
+        st.refresh_gate = Some(release_refresh_rx);
+    }
+
+    std::thread::scope(|scope| {
+        let refresh_handle = scope.spawn(|| auth::access_token(&store));
+
+        refresh_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+
+        logout(&store).unwrap();
+        assert!(!status(&store).unwrap().signed_in);
+
+        release_refresh_tx.send(()).unwrap();
+
+        let err = refresh_handle.join().unwrap().unwrap_err();
+        assert_eq!(err, auth::AuthError::SignedOut);
+    });
+
+    assert!(!status(&store).unwrap().signed_in);
+    assert_eq!(
+        auth::access_token(&store).unwrap_err(),
+        auth::AuthError::SignedOut
+    );
+    let saved_str = std::fs::read_to_string(root.join("auth.json")).unwrap();
+    assert!(!saved_str.contains("access-rotated"));
+    assert!(!saved_str.contains("refresh-rotated"));
+    let saved: Value = serde_json::from_str(&saved_str).unwrap();
+    assert!(saved["credentials"].is_null());
+}
+
+#[test]
+fn concurrency_benchmark_has_zero_busy_errors_and_never_holds_lock_across_io() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap().join("auth");
+    let mock = Fixture::new();
+    let store = AuthStore::for_test(&root, &mock.base, Duration::from_secs(10)).unwrap();
+    mock.login(&store, auth::LoginMode::Continue).unwrap();
+
+    mock.state.lock().unwrap().token_delay = Duration::from_millis(400);
+
+    let (callback_started_tx, callback_started_rx) = std::sync::mpsc::channel();
+    let done = AtomicBool::new(false);
+    let busy_errors = std::sync::atomic::AtomicUsize::new(0);
+    let total_ops = std::sync::atomic::AtomicUsize::new(0);
+    let max_latency_ms = std::sync::atomic::AtomicU64::new(0);
+
+    let store_ref = &store;
+    let done_ref = &done;
+    let busy_ref = &busy_errors;
+    let total_ref = &total_ops;
+    let max_lat_ref = &max_latency_ms;
+
+    std::thread::scope(|scope| {
+        let login_handle = scope.spawn(move || {
+            let mut browser = None;
+            let res = auth::login(store_ref, auth::LoginMode::Continue, |url| {
+                let url = url.to_owned();
+                let _ = callback_started_tx.send(());
+                browser = Some(std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(600));
+                    let _ = ureq::AgentBuilder::new()
+                        .try_proxy_from_env(false)
+                        .timeout(Duration::from_secs(5))
+                        .build()
+                        .get(&url)
+                        .call();
+                }));
+                Ok(())
+            });
+            if let Some(browser) = browser {
+                browser.join().unwrap();
+            }
+            done_ref.store(true, Ordering::Relaxed);
+            res
+        });
+
+        callback_started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+
+        assert!(
+            try_exclusive_session_lock(&root),
+            "session.lock was held during callback I/O"
+        );
+
+        let mut workers = Vec::new();
+        for worker_id in 0..4 {
+            workers.push(scope.spawn(move || {
+                while !done_ref.load(Ordering::Relaxed) {
+                    let start = std::time::Instant::now();
+                    let res = if worker_id % 2 == 0 {
+                        status(store_ref).map(|_| ())
+                    } else {
+                        auth::access_token(store_ref).map(|_| ())
+                    };
+                    let ms = start.elapsed().as_millis() as u64;
+                    max_lat_ref.fetch_max(ms, Ordering::Relaxed);
+                    total_ref.fetch_add(1, Ordering::Relaxed);
+                    if let Err(auth::AuthError::Busy) = res {
+                        busy_ref.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        res.unwrap();
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }));
+        }
+
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(
+            try_exclusive_session_lock(&root),
+            "session.lock was held during token exchange network I/O"
+        );
+
+        for w in workers {
+            w.join().unwrap();
+        }
+        assert!(login_handle.join().unwrap().unwrap().signed_in);
+    });
+
+    let busy = busy_errors.load(Ordering::Relaxed);
+    let ops = total_ops.load(Ordering::Relaxed);
+    let max_ms = max_latency_ms.load(Ordering::Relaxed);
+    assert!(ops > 20, "expected substantial concurrent load, got {ops}");
+    assert_eq!(
+        busy, 0,
+        "expected 0 AuthError::Busy errors across {ops} ops"
+    );
+    assert!(
+        max_ms < 100,
+        "expected max concurrent op latency < 100ms, got {max_ms}ms"
+    );
+}
+
+#[test]
+fn backward_compat_auth_json_and_jwks_cache_reuse() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap().join("auth");
+    let mock = Fixture::new();
+    let store = AuthStore::for_test(&root, &mock.base, Duration::from_secs(5)).unwrap();
+    mock.login(&store, auth::LoginMode::Continue).unwrap();
+    assert_eq!(mock.state.lock().unwrap().jwks_requests, 1);
+
+    // Strip new fields to simulate a legacy auth.json file.
+    let path = root.join("auth.json");
+    let mut v: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    v.as_object_mut().unwrap().remove("generation");
+    v["credentials"]
+        .as_object_mut()
+        .unwrap()
+        .remove("refresh_started_at");
+    v["credentials"]
+        .as_object_mut()
+        .unwrap()
+        .remove("refresh_failed");
+    std::fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
+
+    assert!(status(&store).unwrap().signed_in);
+    assert_eq!(
+        auth::access_token(&store).unwrap().as_str(),
+        "access-initial"
+    );
+
+    // Trigger refresh on the same AuthStore; JWKS should be served from disk cache.
+    expire(&root);
+    assert_eq!(
+        auth::access_token(&store).unwrap().as_str(),
+        "access-rotated"
+    );
+    assert_eq!(
+        mock.state.lock().unwrap().jwks_requests,
+        1,
+        "expected JWKS to be cached across validations"
+    );
+}
+
+#[test]
+fn delayed_login_callback_after_logout_does_not_restore_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap().join("auth");
+    let mock = Fixture::new();
+    let store = AuthStore::for_test(&root, &mock.base, Duration::from_secs(10)).unwrap();
+    mock.login(&store, auth::LoginMode::Continue).unwrap();
+    assert!(status(&store).unwrap().signed_in);
+
+    let (present_tx, present_rx) = std::sync::mpsc::channel();
+    let (release_cb_tx, release_cb_rx) = std::sync::mpsc::channel();
+
+    std::thread::scope(|scope| {
+        let login_handle = scope.spawn(|| {
+            let mut browser = None;
+            let res = auth::login(&store, auth::LoginMode::Continue, |url| {
+                let url = url.to_owned();
+                present_tx.send(()).unwrap();
+                browser = Some(std::thread::spawn(move || {
+                    release_cb_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    let _ = ureq::AgentBuilder::new()
+                        .try_proxy_from_env(false)
+                        .timeout(Duration::from_secs(5))
+                        .build()
+                        .get(&url)
+                        .call();
+                }));
+                Ok(())
+            });
+            if let Some(browser) = browser {
+                browser.join().unwrap();
+            }
+            res
+        });
+
+        present_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        logout(&store).unwrap();
+        assert!(!status(&store).unwrap().signed_in);
+
+        release_cb_tx.send(()).unwrap();
+
+        let err = login_handle.join().unwrap().unwrap_err();
+        assert_eq!(err, auth::AuthError::SignedOut);
+    });
+
+    let st = status(&store).unwrap();
+    assert!(!st.signed_in);
+    assert!(st.needs_login);
+    assert_eq!(
+        auth::access_token(&store).unwrap_err(),
+        auth::AuthError::SignedOut
+    );
+    let saved_str = std::fs::read_to_string(root.join("auth.json")).unwrap();
+    assert!(!saved_str.contains("access-initial"));
+    assert!(!saved_str.contains("refresh-initial"));
+    let saved: Value = serde_json::from_str(&saved_str).unwrap();
+    assert!(saved["credentials"].is_null());
 }

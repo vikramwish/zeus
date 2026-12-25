@@ -164,3 +164,48 @@ fn snapshot_edit_isolated_from_original_and_requires_current_digest() {
     );
     assert!(ws.write("main.rs", "stale", Some(&read.sha256)).is_err());
 }
+
+#[test]
+fn mixed_case_sensitive_paths_are_excluded_and_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("source");
+    fs::create_dir_all(source.join(".AWS")).unwrap();
+    fs::write(source.join("ok.txt"), "safe-content").unwrap();
+    fs::write(source.join(".ENV"), "SECRET=1").unwrap();
+    fs::write(source.join(".Env.local"), "SECRET=2").unwrap();
+    fs::write(source.join("Credentials.json"), "{}").unwrap();
+    fs::write(source.join("Auth.json"), "{}").unwrap();
+    fs::write(source.join("ID_RSA"), "key").unwrap();
+    fs::write(source.join("server.PEM"), "cert").unwrap();
+    fs::write(source.join("api.KEY"), "key").unwrap();
+    fs::write(source.join(".AWS/config"), "profile").unwrap();
+    fs::write(source.join(".DS_Store"), "meta").unwrap();
+
+    let ws = Workspace::snapshot(&source, &tmp.path().join("candidate")).unwrap();
+    assert_eq!(ws.inventory.entries.len(), 1);
+    assert_eq!(ws.inventory.entries[0].path, "ok.txt");
+    assert_eq!(ws.inventory.skipped.len(), 9);
+
+    for bad in [
+        ".ENV",
+        "nested/.Env.local",
+        "Credentials.json",
+        "Auth.json",
+        "ID_RSA",
+        "server.PEM",
+        "api.KEY",
+        ".AWS/config",
+        ".DS_Store",
+    ] {
+        assert!(ws.read(bad).is_err(), "read should reject {bad}");
+        assert!(
+            ws.write(bad, "bad", None).is_err(),
+            "write should reject {bad}"
+        );
+    }
+
+    // Also verify single-file inspect skips mixed-case credential files (walk_root path).
+    let single_inv = workspace::inspect(&source.join(".ENV")).unwrap();
+    assert!(single_inv.entries.is_empty());
+    assert_eq!(single_inv.skipped, vec![".ENV".to_owned()]);
+}
