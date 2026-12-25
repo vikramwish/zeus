@@ -10,6 +10,7 @@ use crate::{
     workspace::Workspace,
 };
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -116,6 +117,70 @@ impl Audit {
         Ok(id)
     }
 }
+struct McpRegistry {
+    servers: Mutex<Vec<(String, McpClient)>>,
+    dispatch: HashMap<String, (usize, String)>,
+}
+impl McpRegistry {
+    fn empty() -> Self {
+        Self {
+            servers: Mutex::new(Vec::new()),
+            dispatch: HashMap::new(),
+        }
+    }
+    fn register(&mut self, server: String, client: McpClient) -> Result<(), String> {
+        let servers = self.servers.get_mut().map_err(|_| "MCP lock poisoned")?;
+        let server_index = servers.len();
+        for tool in client.schemas() {
+            let name = tool["function"]["name"]
+                .as_str()
+                .ok_or("MCP tool missing function name")?;
+            let qualified = format!("mcp__{server}__{name}");
+            if self
+                .dispatch
+                .insert(qualified.clone(), (server_index, name.to_owned()))
+                .is_some()
+            {
+                return Err(format!("duplicate MCP qualified tool name: {qualified}"));
+            }
+            if qualified.len() > 64
+                || !qualified
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                return Err(
+                    "MCP tool name cannot be represented by model function protocol".into(),
+                );
+            }
+        }
+        servers.push((server, client));
+        Ok(())
+    }
+    fn call(&self, qualified_name: &str, args: Value) -> Result<Value, String> {
+        let (server_index, raw_tool_name) = self
+            .dispatch
+            .get(qualified_name)
+            .ok_or_else(|| "unknown MCP capability".to_string())?;
+        let mut servers = self.servers.lock().map_err(|_| "MCP lock poisoned")?;
+        servers[*server_index].1.call(raw_tool_name, args)
+    }
+    fn schemas(&self) -> Vec<Value> {
+        let mut tools = Vec::new();
+        if let Ok(servers) = self.servers.lock() {
+            for (server, client) in servers.iter() {
+                for tool in client.schemas() {
+                    if let Some(name) = tool["function"]["name"].as_str() {
+                        let mut tool = tool.clone();
+                        let qualified = format!("mcp__{server}__{name}");
+                        tool["function"]["name"] = json!(qualified);
+                        tools.push(tool);
+                    }
+                }
+            }
+        }
+        tools
+    }
+}
 struct Shared {
     workspace: Workspace,
     compaction_threshold: usize,
@@ -123,7 +188,7 @@ struct Shared {
     audit: Audit,
     findings: Mutex<Vec<Finding>>,
     sources: Mutex<std::collections::HashSet<String>>,
-    mcp: Mutex<Vec<(String, McpClient)>>,
+    mcp: McpRegistry,
     plugins: Mutex<PluginRuntime>,
     verifier: Vec<String>,
     verifier_timeout: u64,
@@ -395,17 +460,7 @@ impl Host {
                     .call(name, args.clone())
             }
             _ if name.starts_with("mcp__") && matches!(self.authority, Authority::Integrator) => {
-                let mut servers = self.shared.mcp.lock().map_err(|_| "MCP lock poisoned")?;
-                for (server, client) in servers.iter_mut() {
-                    for schema in client.schemas() {
-                        if let Some(tool) = schema["function"]["name"].as_str() {
-                            if name == format!("mcp__{server}__{tool}") {
-                                return client.call(tool, args.clone());
-                            }
-                        }
-                    }
-                }
-                Err("unknown MCP capability".into())
+                self.shared.mcp.call(name, args.clone())
             }
             _ => Err("unknown or unauthorized tool".into()),
         }
@@ -462,17 +517,7 @@ impl ToolHost for Host {
             if !self.shared.verifier.is_empty() {
                 tools.push(schema("run_check","Run the fixed external verifier in its sandbox. No arguments or arbitrary commands permitted.",json!({}),&[]));
             }
-            if let Ok(servers) = self.shared.mcp.lock() {
-                for (server, client) in servers.iter() {
-                    for mut tool in client.schemas() {
-                        if let Some(name) = tool["function"]["name"].as_str() {
-                            let qualified = format!("mcp__{server}__{name}");
-                            tool["function"]["name"] = json!(qualified);
-                            tools.push(tool);
-                        }
-                    }
-                }
-            }
+            tools.extend(self.shared.mcp.schemas());
         }
         tools
     }
@@ -771,8 +816,7 @@ fn run_inner(
         .collect();
     let audit = Audit::new(&run_dir.join("events.jsonl"))?;
     audit.record("start",json!({"task":job.task,"source":job.source,"candidate":workspace.root,"strategy":strategy,"model":job.model,"context":job.context}))?;
-    let mut servers = Vec::new();
-    let mut qualified_names = std::collections::HashSet::new();
+    let mut mcp = McpRegistry::empty();
     for config in &job.mcp {
         let client = McpClient::connect(&McpConfig {
             name: config.name.clone(),
@@ -780,25 +824,7 @@ fn run_inner(
             allowed_tools: config.allowed_tools.clone(),
             timeout_seconds: config.timeout_seconds,
         })?;
-        for tool in client.schemas() {
-            let name = tool["function"]["name"]
-                .as_str()
-                .ok_or("MCP tool missing function name")?;
-            let qualified = format!("mcp__{}__{name}", config.name);
-            if !qualified_names.insert(qualified.clone()) {
-                return Err(format!("duplicate MCP qualified tool name: {qualified}"));
-            }
-            if qualified.len() > 64
-                || !qualified
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-            {
-                return Err(
-                    "MCP tool name cannot be represented by model function protocol".into(),
-                );
-            }
-        }
-        servers.push((config.name.clone(), client));
+        mcp.register(config.name.clone(), client)?;
     }
     let shared = Arc::new(Shared {
         workspace,
@@ -807,7 +833,7 @@ fn run_inner(
         audit,
         findings: Mutex::new(vec![]),
         sources: Mutex::new(sources),
-        mcp: Mutex::new(servers),
+        mcp,
         plugins: Mutex::new(plugins.connect()?),
         verifier: job.verifier.clone(),
         verifier_timeout: job.verifier_timeout,
@@ -1220,10 +1246,11 @@ for line in sys.stdin:
             if reverse {
                 configs.reverse();
             }
-            let servers = configs
-                .iter()
-                .map(|config| (config.name.clone(), McpClient::connect(config).unwrap()))
-                .collect();
+            let mut mcp = McpRegistry::empty();
+            for config in &configs {
+                mcp.register(config.name.clone(), McpClient::connect(config).unwrap())
+                    .unwrap();
+            }
             let host = Host {
                 shared: Arc::new(Shared {
                     workspace: Workspace::snapshot(&source, &dir.path().join("candidate")).unwrap(),
@@ -1232,7 +1259,7 @@ for line in sys.stdin:
                     audit: Audit::new(&dir.path().join("events.jsonl")).unwrap(),
                     findings: Mutex::new(vec![]),
                     sources: Mutex::new(std::collections::HashSet::new()),
-                    mcp: Mutex::new(servers),
+                    mcp,
                     plugins: Mutex::new(PluginRuntime::empty()),
                     verifier: vec![],
                     verifier_timeout: 1,
@@ -1258,7 +1285,10 @@ for line in sys.stdin:
                     json!({"server":server,"tool":"echo","arguments":args})
                 );
             }
-            assert!(host.perform("mcp__a__b__missing", &args).is_err());
+            assert_eq!(
+                host.perform("mcp__a__b__missing", &args).unwrap_err(),
+                "unknown MCP capability"
+            );
             let analyst = Host {
                 shared: host.shared.clone(),
                 authority: Authority::ReadOnly,
@@ -1268,8 +1298,132 @@ for line in sys.stdin:
                 .schemas()
                 .iter()
                 .all(|s| !s["function"]["name"].as_str().unwrap().starts_with("mcp__")));
-            assert!(analyst.perform("mcp__a__b__echo", &args).is_err());
+            assert_eq!(
+                analyst.perform("mcp__a__b__echo", &args).unwrap_err(),
+                "unknown or unauthorized tool"
+            );
         }
+    }
+
+    #[test]
+    fn dispatches_large_schema_without_per_call_schema_cloning() {
+        const LARGE_SCHEMA_FIXTURE: &str = r#"
+import json, sys
+server, tool = sys.argv[1:]
+props = {
+    f"field_{i:04d}": {
+        "type": "string",
+        "description": f"Detailed schema description for field {i:04d} " + ("x" * 240),
+    }
+    for i in range(4500)
+}
+large_schema = {"type": "object", "properties": props}
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request['method']
+    if method == 'notifications/initialized':
+        continue
+    if method == 'initialize':
+        result = {'protocolVersion':'2024-11-05', 'capabilities':{'tools':{}}}
+    elif method == 'tools/list':
+        result = {'tools':[{'name':tool, 'description':'large schema tool', 'inputSchema':large_schema}]}
+    elif method == 'tools/call':
+        result = {'content':[{'type':'text', 'text':json.dumps({'server':server, 'tool':request['params']['name'], 'arguments':request['params']['arguments']})}]}
+    print(json.dumps({'jsonrpc':'2.0', 'id':request['id'], 'result':result}), flush=True)
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("input.txt"), "fixture").unwrap();
+        let cfg = McpConfig {
+            name: "large".into(),
+            command: vec![
+                "/usr/bin/python3".into(),
+                "-u".into(),
+                "-c".into(),
+                LARGE_SCHEMA_FIXTURE.into(),
+                "large".into(),
+                "echo".into(),
+            ],
+            allowed_tools: vec!["echo".into()],
+            timeout_seconds: crate::mcp::DEFAULT_TIMEOUT_SECONDS,
+        };
+        let client = McpClient::connect(&cfg).unwrap();
+        // Borrowed slice returns the exact same pointer across calls (no clone).
+        assert!(std::ptr::eq(
+            client.schemas().as_ptr(),
+            client.schemas().as_ptr()
+        ));
+        let schema_bytes = serde_json::to_vec(client.schemas()).unwrap().len();
+        assert!(
+            schema_bytes > 1_000_000 && schema_bytes < 2 * 1024 * 1024,
+            "expected near-2 MiB schema payload, got {schema_bytes} bytes"
+        );
+
+        let mut mcp = McpRegistry::empty();
+        mcp.register(cfg.name.clone(), client).unwrap();
+        let host = Host {
+            shared: Arc::new(Shared {
+                workspace: Workspace::snapshot(&source, &dir.path().join("candidate")).unwrap(),
+                compaction_threshold: agent::DEFAULT_COMPACTION_THRESHOLD,
+                user_write_paths: None,
+                audit: Audit::new(&dir.path().join("events.jsonl")).unwrap(),
+                findings: Mutex::new(vec![]),
+                sources: Mutex::new(std::collections::HashSet::new()),
+                mcp,
+                plugins: Mutex::new(PluginRuntime::empty()),
+                verifier: vec![],
+                verifier_timeout: 1,
+                checks: AtomicUsize::new(0),
+                verifier_failed: AtomicBool::new(false),
+                token_budget: None,
+                input_tokens: AtomicU64::new(0),
+                output_tokens: AtomicU64::new(0),
+                model_calls: AtomicU64::new(0),
+            }),
+            authority: Authority::Integrator,
+            worker: None,
+        };
+
+        let advertised = host.schemas();
+        assert!(advertised
+            .iter()
+            .any(|s| s["function"]["name"] == "mcp__large__echo"));
+
+        let iterations = 40;
+        let args = json!({"message":"fast"});
+        let dispatch_start = std::time::Instant::now();
+        for _ in 0..iterations {
+            let result = host.perform("mcp__large__echo", &args).unwrap();
+            let echoed: Value =
+                serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                echoed,
+                json!({"server":"large","tool":"echo","arguments":args})
+            );
+        }
+        let dispatch_elapsed = dispatch_start.elapsed();
+
+        let clone_start = std::time::Instant::now();
+        {
+            let servers = host.shared.mcp.servers.lock().unwrap();
+            for _ in 0..iterations {
+                let cloned = std::hint::black_box(servers[0].1.schemas().to_vec());
+                assert_eq!(cloned.len(), 1);
+            }
+        }
+        let clone_elapsed = clone_start.elapsed();
+        println!(
+            "large schema ({schema_bytes} bytes), {iterations} calls: indexed dispatch={dispatch_elapsed:?}, per-call schema clone={clone_elapsed:?}"
+        );
+        assert!(
+            dispatch_elapsed < clone_elapsed,
+            "indexed dispatch ({dispatch_elapsed:?}) should avoid per-call schema cloning overhead ({clone_elapsed:?}) for {schema_bytes}-byte schema"
+        );
+        assert_eq!(
+            host.perform("mcp__large__missing", &args).unwrap_err(),
+            "unknown MCP capability"
+        );
     }
 }
 

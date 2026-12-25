@@ -246,13 +246,18 @@ fn discovery_shares_one_deadline_across_pages() {
 #[test]
 fn handshake_discovery_and_real_stdio_call() {
     let mut c = McpClient::connect(&config("normal")).unwrap();
+    let schemas = c.schemas();
+    assert!(std::ptr::eq(schemas.as_ptr(), c.schemas().as_ptr()));
     assert_eq!(
-        c.schemas(),
+        schemas,
         vec![
             json!({"type":"function","function":{"name":"echo","description":"echo","parameters":{"type":"object"}}})
         ]
     );
     let result = c.call("echo", json!({"message":"hello"})).unwrap();
     assert_eq!(result["content"][0]["text"], "{\"message\": \"hello\"}");
-    assert!(c.call("forbidden", json!({})).is_err());
+    assert_eq!(
+        c.call("forbidden", json!({})).unwrap_err(),
+        "MCP tool not allowed"
+    );
 }

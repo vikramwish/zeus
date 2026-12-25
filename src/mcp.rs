@@ -1,6 +1,7 @@
 //! Approved host integrations; approval is enforced by the caller, not MCP data.
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::{io::AsRawFd, process::CommandExt};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -35,6 +36,7 @@ pub struct McpClient {
     stopped: bool,
     next_id: u64,
     schemas: Vec<Value>,
+    allowed_tools: HashSet<String>,
     timeout: Duration,
 }
 impl McpClient {
@@ -74,6 +76,7 @@ impl McpClient {
             stopped: false,
             next_id: 1,
             schemas: vec![],
+            allowed_tools: HashSet::new(),
             timeout,
         };
         let fd = client.stdin.as_raw_fd();
@@ -142,6 +145,7 @@ impl McpClient {
                     if !tool["inputSchema"].is_object() || tool["inputSchema"]["type"] != "object" {
                         return Err("invalid tool schema".into());
                     }
+                    client.allowed_tools.insert(name.to_owned());
                     client.schemas.push(json!({"type":"function","function":{"name":name,"description":tool["description"].as_str().unwrap_or(""),"parameters":tool["inputSchema"]}}));
                 }
             }
@@ -166,11 +170,11 @@ impl McpClient {
         }
         Err("MCP page limit exceeded".into())
     }
-    pub fn schemas(&self) -> Vec<Value> {
-        self.schemas.clone()
+    pub fn schemas(&self) -> &[Value] {
+        &self.schemas
     }
     pub fn call(&mut self, name: &str, args: Value) -> Result<Value, String> {
-        if !self.schemas.iter().any(|s| s["function"]["name"] == name) {
+        if !self.allowed_tools.contains(name) {
             return Err("MCP tool not allowed".into());
         }
         if !args.is_object() {
