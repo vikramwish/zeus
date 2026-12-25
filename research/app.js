@@ -883,6 +883,20 @@ function initTrialsExplorer(dataset) {
     `;
   }
 
+  function selectTrial(trialId) {
+    if (!trialId) return;
+    selectedId = trialId;
+    tbodyEl.querySelectorAll('tr').forEach((row) => {
+      const isSelected = row.dataset.trialId === selectedId;
+      row.dataset.selected = String(isSelected);
+      const btn = row.querySelector('.trial-select-btn');
+      if (btn) {
+        btn.setAttribute('aria-pressed', String(isSelected));
+      }
+    });
+    renderDetail(trials.find((t) => t.trial === selectedId));
+  }
+
   function renderTable() {
     const q = searchEl.value.trim().toLowerCase();
     const camp = campaignEl.value;
@@ -918,8 +932,8 @@ function initTrialsExplorer(dataset) {
     tbodyEl.innerHTML = filtered
       .map(
         (t) => `
-        <tr data-trial-id="${escapeHtml(t.trial)}" data-selected="${String(t.trial === selectedId)}" tabindex="0">
-          <td class="mono"><strong>${escapeHtml(t.trial)}</strong></td>
+        <tr data-trial-id="${escapeHtml(t.trial)}" data-selected="${String(t.trial === selectedId)}">
+          <td class="mono"><button type="button" class="trial-select-btn" aria-pressed="${String(t.trial === selectedId)}">${escapeHtml(t.trial)}</button></td>
           <td class="mono">${escapeHtml(t.campaign)}</td>
           <td class="mono">${escapeHtml(t.strategy)}</td>
           <td><span class="pill ${statusBadgeClass(t.status)}">${escapeHtml(t.status)}</span></td>
@@ -932,22 +946,14 @@ function initTrialsExplorer(dataset) {
       )
       .join('');
 
-    tbodyEl.querySelectorAll('tr').forEach((row) => {
-      const selectRow = () => {
-        selectedId = row.dataset.trialId;
-        renderTable();
-      };
-      row.addEventListener('click', selectRow);
-      row.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          selectRow();
-        }
-      });
-    });
-
     renderDetail(filtered.find((t) => t.trial === selectedId));
   }
+
+  tbodyEl.addEventListener('click', (e) => {
+    const row = e.target.closest('tr[data-trial-id]');
+    if (!row || !tbodyEl.contains(row)) return;
+    selectTrial(row.dataset.trialId);
+  });
 
   document.getElementById('trials-clear-btn').addEventListener('click', () => {
     searchEl.value = '';
