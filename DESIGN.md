@@ -16,7 +16,8 @@ All interactive surfaces and plates use the shared palette from `research/script
 - `--paper`: `#F7F4EC` (Primary page canvas)
 - `--surface`: `#FFFFFF` (Laboratory plate / card fill)
 - `--panel`: `#ECE7DA` (Inset control surface / metric track)
-- `--rule`: `#D4CCBA` (Card & divider borders)
+- `--rule`: `#D4CCBA` (Decorative card, table & divider borders)
+- `--control-border`: `#7A7467` (Interactive light-surface control borders; WCAG 2.2 AA >= 3:1 on `--surface`, `--paper`, and `--panel`)
 - `--hair`: `#EAE4D5` (Subtle grid hairlines)
 - `--ink`: `#15181E` (Primary obsidian ink)
 - `--graphite`: `#4A505A` (Secondary prose, WCAG AA >= 4.5:1 on `--paper` and `--surface`)
@@ -25,7 +26,7 @@ All interactive surfaces and plates use the shared palette from `research/script
 - `--teal`: `#156654` / `--teal-soft`: `#EEF6F3` (Seatbelt / bwrap trust anchor, verified pass)
 - `--slate`: `#28527D` / `--slate-soft`: `#EFF4F9` (Parallel workers, UCB exploration, worker handoffs)
 - `--ochre`: `#8F5706` / `--ochre-soft`: `#FCF5E8` (Transport/timeout infrastructure failures, zero router update)
-- `--night`: `#0C0F16`, `--night-card`: `#141923`, `--night-line`: `#283040`, `--night-text`: `#ECEFF4`, `--night-muted`: `#9BA6B4`
+- `--night`: `#0C0F16`, `--night-card`: `#141923`, `--night-line`: `#283040` (Decorative dark-surface dividers), `--night-control-border`: `#6E7A8F` (Interactive dark-surface control borders; WCAG 2.2 AA >= 3:1 on `--night` and `--night-card`), `--night-text`: `#ECEFF4`, `--night-muted`: `#9BA6B4`
 
 ## 3. Typography & Hierarchy
 - **Editorial Display / Section Titles (`--font-serif`):** `'Iowan Old Style', 'Charter', 'Palatino Linotype', Palatino, Georgia, serif` for report headings (`clamp(2rem, 3.6vw, 3.1rem)` hero, `1.55rem` section heads) with tight optical tracking (`-0.02em`).
@@ -33,8 +34,8 @@ All interactive surfaces and plates use the shared palette from `research/script
 - **Telemetry, Paths & Schemas (`--font-mono`):** `'SFMono-Regular', ui-monospace, Menlo, Consolas, monospace` with `tabular-nums` for durations, SHA-256 bindings, file scopes, and UCB scores.
 
 ## 4. Accessibility, Responsiveness & Motion
-- **Contrast:** Every body, label, pill, and dark-terminal token satisfies WCAG 2.1 AA (`>= 4.5:1` normal text, `>= 3:1` UI borders/graphics).
-- **Keyboard & Focus:** Clear `2px solid #D93B21` focus-visible rings on tabs, sliders, editors, and buttons; semantic `<header>`, `<nav>`, `<main>`, `<section>`, `<footer>` landmarks and `aria-live="polite"` simulator summaries.
+- **Contrast:** Every body, label, pill, interactive control border (`--control-border`, `--night-control-border`), and dark-terminal token satisfies WCAG 2.2 AA (`>= 4.5:1` normal text, `>= 3:1` UI component boundaries/graphics). Hairline tokens (`--rule`, `--night-line`) are reserved strictly for non-interactive cards, tables, and section dividers.
+- **Keyboard & Focus:** High-contrast dual-ring `:focus-visible` indicators on tabs, sliders, editors, links, and buttons—using `outline: 2px solid var(--ink)` (`#15181E`) with `outline-offset: 2px` and a `box-shadow: 0 0 0 2px var(--surface)` halo on light surfaces, and `outline: 2px solid var(--night-text)` (`#ECEFF4`) with `outline-offset: 2px` and a `box-shadow: 0 0 0 2px var(--night)` halo on dark surfaces (`.masthead`, `.site-footer`, `.topnav a`, `.btn-dark`). Using native `outline` for the primary ring preserves focus visibility under Windows Forced Colors Mode (`@media (forced-colors: active)`). Includes semantic `<header>`, `<nav>`, `<main>`, `<section>`, `<footer>` landmarks and `aria-live="polite"` simulator summaries.
 - **Breakpoints:** Desktop `>= 1040px` (two-column interactive workbench), tablet `720px–1039px`, and single-column mobile (`390px`) with zero horizontal scroll (`scrollWidth <= innerWidth`) and horizontally scrollable tables/Gantt wrappers where needed.
 - **Motion:** Subtle `160ms ease` border/tab transitions only; disabled automatically under `@media (prefers-reduced-motion: reduce)`.
 

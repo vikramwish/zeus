@@ -8,6 +8,7 @@
   --panel: #ece7da;
   --panel-alt: #e4decf;
   --rule: #d4ccba;
+  --control-border: #7a7467;
   --hair: #eae4d5;
 
   --ink: #15181e;
@@ -28,6 +29,7 @@
   --night: #0c0f16;
   --night-card: #141923;
   --night-line: #283040;
+  --night-control-border: #6e7a8f;
   --night-text: #eceff4;
   --night-muted: #9ba6b4;
 
@@ -78,8 +80,18 @@ svg {
 }
 
 :focus-visible {
-  outline: 2px solid var(--bolt);
+  outline: 2px solid var(--ink);
   outline-offset: 2px;
+  box-shadow: 0 0 0 2px var(--surface);
+}
+
+.masthead :focus-visible,
+.site-footer :focus-visible,
+.topnav a:focus-visible,
+.btn-dark:focus-visible {
+  outline: 2px solid var(--night-text);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 2px var(--night);
 }
 
 .skip-link {
@@ -238,7 +250,7 @@ svg {
   font-weight: 600;
   text-decoration: none;
   cursor: pointer;
-  border: 1px solid var(--rule);
+  border: 1px solid var(--control-border);
   background: var(--surface);
   color: var(--ink);
   transition: border-color 160ms ease, background-color 160ms ease, color 160ms ease;
@@ -257,12 +269,12 @@ svg {
 
 .btn-dark {
   background: var(--night-card);
-  border-color: var(--night-line);
+  border-color: var(--night-control-border);
   color: var(--night-text);
 }
 
 .btn-dark:hover {
-  border-color: #6b7688;
+  border-color: var(--night-muted);
   background: #1a212e;
 }
 
@@ -495,7 +507,7 @@ main {
   font-weight: 600;
   padding: 0.36rem 0.65rem;
   border-radius: var(--radius-sm);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--control-border);
   background: var(--surface);
   color: var(--graphite);
   cursor: pointer;
@@ -524,7 +536,7 @@ main {
   font-size: 0.81rem;
   color: var(--ink);
   background: var(--surface);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--control-border);
   border-radius: var(--radius-sm);
   padding: 0.48rem 0.62rem;
 }
@@ -1006,7 +1018,7 @@ tbody tr[data-selected='true'] {
   font-weight: 600;
   padding: 0.38rem 0.68rem;
   border-radius: var(--radius-sm);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--control-border);
   background: var(--surface);
   color: var(--graphite);
   cursor: pointer;
