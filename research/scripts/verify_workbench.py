@@ -36,7 +36,11 @@ def verify(screenshots_dir: Path | None) -> None:
         with sync_playwright() as p:
             browser = p.chromium.launch()
             axe = Axe()
-            for label, viewport in [("desktop-1440", {"width": 1440, "height": 900}), ("mobile-390", {"width": 390, "height": 844})]:
+            for label, viewport in [
+                ("desktop-1440", {"width": 1440, "height": 900}),
+                ("mobile-390", {"width": 390, "height": 844}),
+                ("reflow-320", {"width": 320, "height": 640}),
+            ]:
                 context = browser.new_context(viewport=viewport)
                 page = context.new_page()
                 console_errors: list[str] = []
@@ -181,7 +185,52 @@ def verify(screenshots_dir: Path | None) -> None:
                 page.locator("#j-samples").fill("42")
                 assert "Rank" in page.locator("#judge-decision").inner_text()
 
-                # Lab 4: Field trials search + no-match empty state + recovery
+                # Lab 4: Field trials semantics, keyboard focus retention, search + empty state + recovery
+                caption_text = page.locator("#trials-table caption").inner_text().strip()
+                assert caption_text, f"{label}: #trials-table caption is missing or empty"
+                assert page.locator("#trials-table thead th[scope='col']").count() == 9, (
+                    f"{label}: expected 9 th[scope='col'] headers in #trials-table"
+                )
+
+                first_row = page.locator("#trials-tbody tr:first-child")
+                first_btn = first_row.locator("button.trial-select-btn")
+                second_row = page.locator("#trials-tbody tr:nth-child(2)")
+                second_btn = second_row.locator("button.trial-select-btn")
+
+                first_btn.focus()
+                page.keyboard.press("Enter")
+                active_after_enter = page.evaluate(
+                    "() => ({ tag: document.activeElement?.tagName, text: document.activeElement?.textContent?.trim() })"
+                )
+                assert active_after_enter == {"tag": "BUTTON", "text": "T01"}, (
+                    f"{label}: Enter dropped focus from T01 button: {active_after_enter}"
+                )
+                assert first_btn.get_attribute("aria-pressed") == "true", f"{label}: T01 aria-pressed not true"
+                assert first_row.get_attribute("data-selected") == "true", f"{label}: T01 data-selected not true"
+                assert "T01" in page.locator("#trial-detail").inner_text(), f"{label}: #trial-detail did not update to T01"
+
+                second_btn.focus()
+                page.keyboard.press("Space")
+                active_after_space = page.evaluate(
+                    "() => ({ tag: document.activeElement?.tagName, text: document.activeElement?.textContent?.trim() })"
+                )
+                assert active_after_space == {"tag": "BUTTON", "text": "T02"}, (
+                    f"{label}: Space dropped focus from T02 button: {active_after_space}"
+                )
+                assert second_btn.get_attribute("aria-pressed") == "true", f"{label}: T02 aria-pressed not true"
+                assert first_btn.get_attribute("aria-pressed") == "false", f"{label}: T01 aria-pressed did not reset"
+                assert second_row.get_attribute("data-selected") == "true", f"{label}: T02 data-selected not true"
+                assert first_row.get_attribute("data-selected") == "false", f"{label}: T01 data-selected did not reset"
+                assert "T02" in page.locator("#trial-detail").inner_text(), f"{label}: #trial-detail did not update to T02"
+
+                # Pointer click on a non-button cell still selects the row cleanly
+                third_row = page.locator("#trials-tbody tr:nth-child(3)")
+                third_row.locator("td:nth-child(2)").click()
+                assert third_row.locator("button.trial-select-btn").get_attribute("aria-pressed") == "true", (
+                    f"{label}: clicking row cell did not select T03"
+                )
+                assert "T03" in page.locator("#trial-detail").inner_text(), f"{label}: #trial-detail did not update to T03"
+
                 page.locator("#trial-search").fill("NO_SUCH_TRIAL_999")
                 assert not page.locator("#trials-empty").is_hidden(), f"{label}: empty state did not appear"
                 page.locator("#trials-clear-btn").click()
@@ -209,10 +258,10 @@ def verify(screenshots_dir: Path | None) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Verify research/index.html with Playwright.")
-    parser.add_argument("--screenshots-dir", type=Path, default=None, help="Directory to write 1440px and 390px PNG captures.")
+    parser.add_argument("--screenshots-dir", type=Path, default=None, help="Directory to write 1440px, 390px, and 320px PNG captures.")
     args = parser.parse_args()
     verify(args.screenshots_dir)
-    print("Workbench Playwright verification passed (1440px & 390px).")
+    print("Workbench Playwright verification passed (1440px, 390px & 320px).")
 
 
 if __name__ == "__main__":

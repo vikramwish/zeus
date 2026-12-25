@@ -70,6 +70,16 @@ kbd,
   font-variant-numeric: tabular-nums;
 }
 
+code {
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+pre code {
+  word-break: normal;
+  overflow-wrap: normal;
+}
+
 img,
 svg {
   max-width: 100%;
@@ -97,6 +107,18 @@ svg {
 .skip-link:focus {
   left: 1rem;
   top: 1rem;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 
 .container {
@@ -395,6 +417,10 @@ main {
   margin-bottom: 1.25rem;
 }
 
+.section-header > div {
+  min-width: 0;
+}
+
 .section-num {
   display: block;
   font-family: var(--font-mono);
@@ -450,6 +476,7 @@ main {
 }
 
 .prose-note {
+  min-width: 0;
   margin: 0 0 1rem;
   color: var(--graphite);
   font-size: 0.92rem;
@@ -979,12 +1006,41 @@ th {
   background: var(--paper);
 }
 
+tbody tr {
+  cursor: pointer;
+}
+
 tbody tr:hover {
   background: #faf8f2;
 }
 
 tbody tr[data-selected='true'] {
   background: var(--slate-soft);
+}
+
+.trial-select-btn {
+  appearance: none;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: inherit;
+  font-weight: 700;
+  color: var(--ink);
+  cursor: pointer;
+  text-align: left;
+  border-radius: 2px;
+}
+
+.trial-select-btn:hover {
+  color: var(--bolt);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.trial-select-btn[aria-pressed='true'] {
+  color: var(--bolt);
 }
 
 .trial-detail {
