@@ -7,7 +7,7 @@
 <rect x="36.0" y="30.0" width="64.0" height="24.0" rx="4" fill="#D93B21" stroke="none" stroke-width="0" />
 <text x="68.0" y="46.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#FFFFFF" font-weight="bold" text-anchor="middle" font-style="normal" letter-spacing="1.4" >FIG. 1</text>
 <text x="114.0" y="49.0" font-family="'Iowan Old Style', 'Charter', 'Palatino Linotype', Palatino, Georgia, serif" font-size="21.5" fill="#15181E" font-weight="bold" text-anchor="start" font-style="normal" letter-spacing="0" >System Architecture &amp; Dual Capability Boundary</text>
-<text x="1164.0" y="46.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" fill="#7D838E" font-weight="normal" text-anchor="end" font-style="normal" letter-spacing="1.3" >ZEUS · TECHNICAL REPORT TR-01</text>
+<text x="1164.0" y="46.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" fill="#565C66" font-weight="normal" text-anchor="end" font-style="normal" letter-spacing="1.3" >ZEUS · TECHNICAL REPORT TR-01</text>
 <line x1="36.0" y1="66.0" x2="1164.0" y2="66.0" stroke="#15181E" stroke-width="1.2" />
 <line x1="36.0" y1="69.5" x2="1164.0" y2="69.5" stroke="#D4CCBA" stroke-width="0.7" />
 <rect x="36.0" y="86.0" width="1128.0" height="224.0" rx="8" fill="#FFFFFF" stroke="#D4CCBA" stroke-width="1" filter="url(#shadow-card)"/>
@@ -15,11 +15,11 @@
 <text x="242.0" y="117.0" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#525760" font-weight="500" text-anchor="start" font-style="normal" letter-spacing="0" >Owns candidate snapshots, sandboxed execution, immutable audit ledger, and router state</text>
 <rect x="36.0" y="366.0" width="1128.0" height="250.0" rx="8" fill="#FFFFFF" stroke="#D4CCBA" stroke-width="1" filter="url(#shadow-card)"/>
 <rect x="36.0" y="366.0" width="1128.0" height="250.0" rx="8" fill="url(#hatch-model)" stroke="none" stroke-width="0" />
-<rect x="52.0" y="380.0" width="190.0" height="24.0" rx="12.0" fill="#FDF1EE" stroke="#D93B21" stroke-width="1" /><text x="147.0" y="395.5" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.2" fill="#D93B21" font-weight="bold" text-anchor="middle" font-style="normal" letter-spacing="1.1" >UNTRUSTED MODEL ZONE</text>
+<rect x="52.0" y="380.0" width="190.0" height="24.0" rx="12.0" fill="#FDF1EE" stroke="#D93B21" stroke-width="1" /><text x="147.0" y="395.5" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.2" fill="#B82D16" font-weight="bold" text-anchor="middle" font-style="normal" letter-spacing="1.1" >UNTRUSTED MODEL ZONE</text>
 <text x="276.0" y="397.0" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.8" fill="#525760" font-weight="500" text-anchor="start" font-style="normal" letter-spacing="0" >Model outputs &amp; tool calls are untrusted data, never capability approval</text>
 <line x1="36.0" y1="338.0" x2="1164.0" y2="338.0" stroke="#D93B21" stroke-width="1.6" stroke-dasharray="7 5"/>
 <rect x="330.0" y="325.0" width="370.0" height="26.0" rx="13" fill="#FFFFFF" stroke="#D93B21" stroke-width="1.2" />
-<text x="515.0" y="342.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#D93B21" font-weight="bold" text-anchor="middle" font-style="normal" letter-spacing="0.8" >ToolHost CAPABILITY BOUNDARY (AT DISPATCH)</text>
+<text x="515.0" y="342.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#B82D16" font-weight="bold" text-anchor="middle" font-style="normal" letter-spacing="0.8" >ToolHost CAPABILITY BOUNDARY (AT DISPATCH)</text>
 <rect x="56.0" y="152.0" width="140.0" height="66.0" rx="6" fill="#ECE7DA" stroke="#15181E" stroke-width="1.2" />
 <text x="126.0" y="179.0" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" fill="#15181E" font-weight="bold" text-anchor="middle" font-style="normal" letter-spacing="0" >job.json</text>
 <text x="126.0" y="200.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.2" fill="#525760" font-weight="normal" text-anchor="middle" font-style="normal" letter-spacing="0.1" >task · scopes · argv</text>
@@ -39,8 +39,8 @@
 <rect x="1046.0" y="152.0" width="102.0" height="66.0" rx="6" fill="#ECE7DA" stroke="#15181E" stroke-width="1.2" />
 <text x="1097.0" y="179.0" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" fill="#15181E" font-weight="bold" text-anchor="middle" font-style="normal" letter-spacing="0" >router</text>
 <text x="1097.0" y="200.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.2" fill="#525760" font-weight="normal" text-anchor="middle" font-style="normal" letter-spacing="0.1" >UCB1 + Judge</text>
-<text x="1097.0" y="138.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" fill="#B5760D" font-weight="bold" text-anchor="middle" font-style="normal" letter-spacing="0.2" >infra/cancel/timeout</text>
-<text x="1097.0" y="238.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" fill="#B5760D" font-weight="normal" text-anchor="middle" font-style="normal" letter-spacing="0.2" >zero reward update</text>
+<text x="1097.0" y="138.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" fill="#8F5706" font-weight="bold" text-anchor="middle" font-style="normal" letter-spacing="0.2" >infra/cancel/timeout</text>
+<text x="1097.0" y="238.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" fill="#8F5706" font-weight="normal" text-anchor="middle" font-style="normal" letter-spacing="0.2" >zero reward update</text>
 <text x="1097.0" y="253.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" fill="#28527D" font-weight="normal" text-anchor="middle" font-style="normal" letter-spacing="0.2" >shadow judge: passive</text>
 <rect x="56.0" y="238.0" width="392.0" height="42.0" rx="6" fill="#ECE7DA" stroke="#D4CCBA" stroke-width="1" />
 <text x="68.0" y="255.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.8" fill="#15181E" font-weight="bold" text-anchor="start" font-style="normal" letter-spacing="0.4" >HOST-PRIVILEGED EXTENSIONS (NOT SANDBOXED)</text>
@@ -60,10 +60,10 @@
 <text x="742.0" y="475.0" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" fill="#15181E" font-weight="bold" text-anchor="middle" font-style="normal" letter-spacing="0" >integrator</text>
 <text x="742.0" y="496.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#525760" font-weight="normal" text-anchor="middle" font-style="normal" letter-spacing="0.1" >≤8 KiB worker handoffs</text>
 <rect x="910.0" y="448.0" width="156.0" height="66.0" rx="6" fill="#FDF1EE" stroke="#D93B21" stroke-width="1.4" />
-<text x="988.0" y="475.0" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" fill="#D93B21" font-weight="bold" text-anchor="middle" font-style="normal" letter-spacing="0" >repair loop</text>
+<text x="988.0" y="475.0" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" fill="#B82D16" font-weight="bold" text-anchor="middle" font-style="normal" letter-spacing="0" >repair loop</text>
 <text x="988.0" y="496.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#525760" font-weight="normal" text-anchor="middle" font-style="normal" letter-spacing="0.1" >≤ max_repairs</text>
 <text x="471.0" y="540.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#156654" font-weight="bold" text-anchor="middle" font-style="normal" letter-spacing="0.2" >read · search · exact edit</text>
-<text x="471.0" y="557.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#D93B21" font-weight="bold" text-anchor="middle" font-style="normal" letter-spacing="0.2" >no exec · no MCP · no shell · no recurse</text>
+<text x="471.0" y="557.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#B82D16" font-weight="bold" text-anchor="middle" font-style="normal" letter-spacing="0.2" >no exec · no MCP · no shell · no recurse</text>
 <line x1="196.0" y1="185.0" x2="219.0" y2="185.0" stroke="#15181E" stroke-width="1.4" marker-end="url(#arrow-ink)"/>
 <line x1="366.0" y1="185.0" x2="389.0" y2="185.0" stroke="#15181E" stroke-width="1.4" marker-end="url(#arrow-ink)"/>
 <path d="M473 218V296H260V444" fill="none" stroke="#15181E" stroke-width="1.5" marker-end="url(#arrow-ink)"/>
@@ -77,7 +77,7 @@
 <text x="852.0" y="171.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" fill="#156654" font-weight="bold" text-anchor="middle" font-style="normal" letter-spacing="0.4" >PASS</text>
 <line x1="1016.0" y1="185.0" x2="1042.0" y2="185.0" stroke="#156654" stroke-width="1.8" marker-end="url(#arrow-teal)"/>
 <path d="M802 218V276H988V444" fill="none" stroke="#D93B21" stroke-width="1.6" marker-end="url(#arrow-bolt)"/>
-<text x="1000.0" y="294.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#D93B21" font-weight="bold" text-anchor="start" font-style="normal" letter-spacing="0.4" >FAIL</text>
+<text x="1000.0" y="294.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#B82D16" font-weight="bold" text-anchor="start" font-style="normal" letter-spacing="0.4" >FAIL</text>
 <path d="M988 331.5L994.5 338L988 344.5L981.5 338Z" fill="#FFFFFF" stroke="#D93B21" stroke-width="1.5" />
 <line x1="910.0" y1="481.0" x2="834.0" y2="481.0" stroke="#D93B21" stroke-width="1.6" marker-end="url(#arrow-bolt)"/>
 <line x1="44.0" y1="644.0" x2="78.0" y2="644.0" stroke="#15181E" stroke-width="1.5" marker-end="url(#arrow-ink)"/>
@@ -87,7 +87,7 @@
 <rect x="495.0" y="635.0" width="22.0" height="18.0" rx="3" fill="#EEF6F3" stroke="#156654" stroke-width="1.8" />
 <text x="526.0" y="648.0" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#156654" font-weight="500" text-anchor="start" font-style="normal" letter-spacing="0" >External trust anchor (outside candidate)</text>
 <line x1="810.0" y1="644.0" x2="844.0" y2="644.0" stroke="#D93B21" stroke-width="1.5" marker-end="url(#arrow-bolt)"/>
-<text x="854.0" y="648.0" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#D93B21" font-weight="500" text-anchor="start" font-style="normal" letter-spacing="0" >Bounded repair path (≤ max_repairs)</text>
+<text x="854.0" y="648.0" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#B82D16" font-weight="500" text-anchor="start" font-style="normal" letter-spacing="0" >Bounded repair path (≤ max_repairs)</text>
 <line x1="36.0" y1="668.0" x2="1164.0" y2="668.0" stroke="#D4CCBA" stroke-width="0.8" />
 <text x="36.0" y="688.0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" fill="#525760" font-weight="normal" text-anchor="start" font-style="normal" letter-spacing="0.3" >Source: src/runtime.rs, src/agent.rs, src/process.rs, src/plugins.rs. Model outputs never grant filesystem or execution authority.</text>
 </svg>
