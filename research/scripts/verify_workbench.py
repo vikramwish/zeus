@@ -34,7 +34,11 @@ def verify(screenshots_dir: Path | None) -> None:
     try:
         with sync_playwright() as p:
             browser = p.chromium.launch()
-            for label, viewport in [("desktop-1440", {"width": 1440, "height": 900}), ("mobile-390", {"width": 390, "height": 844})]:
+            for label, viewport in [
+                ("desktop-1440", {"width": 1440, "height": 900}),
+                ("mobile-390", {"width": 390, "height": 844}),
+                ("reflow-320", {"width": 320, "height": 640}),
+            ]:
                 context = browser.new_context(viewport=viewport)
                 page = context.new_page()
                 console_errors: list[str] = []
@@ -124,10 +128,10 @@ def verify(screenshots_dir: Path | None) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Verify research/index.html with Playwright.")
-    parser.add_argument("--screenshots-dir", type=Path, default=None, help="Directory to write 1440px and 390px PNG captures.")
+    parser.add_argument("--screenshots-dir", type=Path, default=None, help="Directory to write 1440px, 390px, and 320px PNG captures.")
     args = parser.parse_args()
     verify(args.screenshots_dir)
-    print("Workbench Playwright verification passed (1440px & 390px).")
+    print("Workbench Playwright verification passed (1440px, 390px & 320px).")
 
 
 if __name__ == "__main__":
