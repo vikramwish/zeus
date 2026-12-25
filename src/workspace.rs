@@ -25,6 +25,11 @@ pub struct Inventory {
     pub entries: Vec<Entry>,
     pub skipped: Vec<String>,
 }
+#[derive(Debug)]
+pub(crate) struct SkillCandidates {
+    pub names: Vec<String>,
+    pub skipped: Vec<String>,
+}
 #[derive(Debug, Serialize)]
 pub struct ReadResult {
     pub content: String,
@@ -50,8 +55,9 @@ pub fn digest(bytes: &[u8]) -> String {
     std::str::from_utf8(&out).unwrap_or_default().to_owned()
 }
 fn excluded(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
     matches!(
-        name,
+        lower.as_str(),
         ".git"
             | "node_modules"
             | "target"
@@ -62,7 +68,7 @@ fn excluded(name: &str) -> bool {
             | ".aws"
             | ".hermes"
             | ".native-agent"
-            | ".DS_Store"
+            | ".ds_store"
             | "auth.json"
             | "credentials.json"
             | "id_rsa"
@@ -77,16 +83,16 @@ fn excluded(name: &str) -> bool {
             | ".kube"
             | ".gnupg"
             | ".terraform"
-    ) || name == ".env"
-        || name.starts_with(".env.")
-        || name.ends_with(".pem")
-        || name.ends_with(".key")
-        || name.ends_with(".p12")
-        || name.ends_with(".pfx")
-        || name.ends_with(".jks")
-        || name.ends_with(".keystore")
-        || name.ends_with(".tfstate")
-        || name.ends_with(".tfstate.backup")
+    ) || lower == ".env"
+        || lower.starts_with(".env.")
+        || lower.ends_with(".pem")
+        || lower.ends_with(".key")
+        || lower.ends_with(".p12")
+        || lower.ends_with(".pfx")
+        || lower.ends_with(".jks")
+        || lower.ends_with(".keystore")
+        || lower.ends_with(".tfstate")
+        || lower.ends_with(".tfstate.backup")
 }
 
 /// Conservative content check for credentials in ordinary text files. Matches
@@ -976,40 +982,84 @@ impl Workspace {
     pub fn list(&self) -> Result<Inventory, String> {
         inspect(&self.root)
     }
-    pub(crate) fn inspect_subdir(&self, subdir: &str) -> Result<Inventory, String> {
-        let sub = self.root.join(subdir);
-        let meta = match std::fs::symlink_metadata(&sub) {
+    pub(crate) fn discover_skills(&self) -> Result<SkillCandidates, String> {
+        let mut names = Vec::new();
+        let mut skipped = Vec::new();
+        let sub = self.root.join("skills");
+        let meta = match fs::symlink_metadata(&sub) {
             Ok(meta) => meta,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Inventory {
-                    entries: vec![],
-                    skipped: vec![],
-                });
+                return Ok(SkillCandidates { names, skipped });
             }
             Err(e) => return Err(e.to_string()),
         };
-        let mut ctx = WalkCtx {
-            inv: Inventory {
-                entries: vec![],
-                skipped: vec![],
-            },
-            total: 0,
-            scratch: Vec::with_capacity(64 * 1024),
-            copy_root: None,
-        };
         if meta.file_type().is_symlink() {
-            ctx.inv.skipped.push(format!("{subdir} (symlink)"));
-        } else if excluded(subdir) {
-            ctx.inv.skipped.push(subdir.to_owned());
-        } else if meta.is_dir() {
-            walk_dir(&sub, subdir, 1, &mut ctx)?;
-        } else if meta.is_file() {
-            let mut created = true;
-            visit_regular_file(&sub, subdir, &meta, &mut created, &mut ctx)?;
-        } else {
-            ctx.inv.skipped.push(format!("{subdir} (not regular)"));
+            skipped.push("skills (symlink)".into());
+            return Ok(SkillCandidates { names, skipped });
         }
-        Ok(ctx.inv)
+        if !meta.is_dir() {
+            if !meta.is_file() {
+                skipped.push("skills (not regular)".into());
+            }
+            return Ok(SkillCandidates { names, skipped });
+        }
+
+        let mut entries = Vec::new();
+        for entry in fs::read_dir(&sub).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            entries.push((entry.file_name(), entry.file_type().ok()));
+            if entries.len() > 10_000 {
+                return Err("directory entry limit exceeded".into());
+            }
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (os_name, ft) in entries {
+            let name = os_name.to_str().ok_or("non-UTF8 filename")?;
+            let relative = format!("skills/{name}");
+            if excluded(name) {
+                skipped.push(relative);
+            } else if ft.is_some_and(|t| t.is_symlink()) {
+                skipped.push(format!("{relative} (symlink)"));
+            } else if !ft.is_some_and(|t| t.is_file()) {
+                let child = sub.join(name);
+                let is_dir = if ft.is_some_and(|t| t.is_dir()) {
+                    true
+                } else {
+                    let child_meta = fs::symlink_metadata(&child).map_err(|e| e.to_string())?;
+                    if child_meta.file_type().is_symlink() {
+                        skipped.push(format!("{relative} (symlink)"));
+                        false
+                    } else if child_meta.is_dir() {
+                        true
+                    } else if child_meta.is_file() {
+                        false
+                    } else {
+                        skipped.push(format!("{relative} (not regular)"));
+                        false
+                    }
+                };
+                if is_dir {
+                    match fs::symlink_metadata(child.join("SKILL.md")) {
+                        Ok(skill_meta) => {
+                            if skill_meta.file_type().is_symlink() {
+                                skipped.push(format!("{relative}/SKILL.md (symlink)"));
+                            } else if skill_meta.is_file() {
+                                names.push(name.to_owned());
+                            } else if !skill_meta.is_dir() {
+                                skipped.push(format!("{relative}/SKILL.md (not regular)"));
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                        Err(e) => return Err(e.to_string()),
+                    }
+                }
+            }
+            if skipped.len() > MAX_FILES {
+                return Err("too many skipped entries".into());
+            }
+        }
+        Ok(SkillCandidates { names, skipped })
     }
 }
 
@@ -1051,5 +1101,66 @@ mod tests {
         // Short decoys should never trigger false positives.
         let decoy = format!("// {}{}{}123 {}", "sk-", "short AKIA", "123 ", "AIza_short");
         assert_eq!(secret_like(&decoy), None);
+    }
+
+    #[test]
+    fn excluded_matches_ascii_case_insensitively() {
+        for name in [
+            ".ENV",
+            ".Env.local",
+            "Credentials.json",
+            "Auth.json",
+            "ID_RSA",
+            "server.PEM",
+            "api.KEY",
+            ".AWS",
+            ".SSH",
+            ".DS_Store",
+            ".ds_store",
+            ".DS_STORE",
+            "TERRAFORM.TFSTATE.BACKUP",
+        ] {
+            assert!(excluded(name), "{name} should be excluded");
+        }
+        for name in [
+            "app.txt",
+            "README.md",
+            "env_config.rs",
+            "credentials_helper.rs",
+            "pem_parser.rs",
+            "key_store.rs",
+        ] {
+            assert!(!excluded(name), "{name} should not be excluded");
+        }
+    }
+
+    #[test]
+    fn discover_skills_skips_mixed_case_excluded_dirs_and_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        fs::create_dir_all(source.join("skills/good")).unwrap();
+        fs::write(source.join("skills/good/SKILL.md"), "hello").unwrap();
+        fs::write(source.join("skills/README.md"), "ignored").unwrap();
+        let ws = Workspace::snapshot(&source, &tmp.path().join("candidate")).unwrap();
+        // Plant mixed-case excluded entries directly in candidate to test discover_skills.
+        fs::create_dir_all(ws.root.join("skills/.AWS")).unwrap();
+        fs::write(ws.root.join("skills/.AWS/SKILL.md"), "secret").unwrap();
+        fs::write(ws.root.join("skills/.ENV"), "SECRET=1").unwrap();
+        fs::write(ws.root.join("skills/.Env.local"), "SECRET=2").unwrap();
+        fs::write(ws.root.join("skills/Credentials.json"), "{}").unwrap();
+        fs::write(ws.root.join("skills/.DS_Store"), "meta").unwrap();
+
+        let discovered = ws.discover_skills().unwrap();
+        assert_eq!(discovered.names, vec!["good".to_owned()]);
+        assert_eq!(
+            discovered.skipped,
+            vec![
+                "skills/.AWS".to_owned(),
+                "skills/.DS_Store".to_owned(),
+                "skills/.ENV".to_owned(),
+                "skills/.Env.local".to_owned(),
+                "skills/Credentials.json".to_owned(),
+            ]
+        );
     }
 }
