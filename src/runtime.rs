@@ -771,35 +771,6 @@ fn run_inner(
         .collect();
     let audit = Audit::new(&run_dir.join("events.jsonl"))?;
     audit.record("start",json!({"task":job.task,"source":job.source,"candidate":workspace.root,"strategy":strategy,"model":job.model,"context":job.context}))?;
-    let mut servers = Vec::new();
-    let mut qualified_names = std::collections::HashSet::new();
-    for config in &job.mcp {
-        let client = McpClient::connect(&McpConfig {
-            name: config.name.clone(),
-            command: config.command.clone(),
-            allowed_tools: config.allowed_tools.clone(),
-            timeout_seconds: config.timeout_seconds,
-        })?;
-        for tool in client.schemas() {
-            let name = tool["function"]["name"]
-                .as_str()
-                .ok_or("MCP tool missing function name")?;
-            let qualified = format!("mcp__{}__{name}", config.name);
-            if !qualified_names.insert(qualified.clone()) {
-                return Err(format!("duplicate MCP qualified tool name: {qualified}"));
-            }
-            if qualified.len() > 64
-                || !qualified
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-            {
-                return Err(
-                    "MCP tool name cannot be represented by model function protocol".into(),
-                );
-            }
-        }
-        servers.push((config.name.clone(), client));
-    }
     let shared = Arc::new(Shared {
         workspace,
         compaction_threshold: job.compaction_threshold_bytes,
@@ -807,8 +778,8 @@ fn run_inner(
         audit,
         findings: Mutex::new(vec![]),
         sources: Mutex::new(sources),
-        mcp: Mutex::new(servers),
-        plugins: Mutex::new(plugins.connect()?),
+        mcp: Mutex::new(Vec::new()),
+        plugins: Mutex::new(plugins.connect_hooks()?),
         verifier: job.verifier.clone(),
         verifier_timeout: job.verifier_timeout,
         checks: AtomicUsize::new(0),
@@ -867,6 +838,70 @@ fn run_inner(
     result
 }
 
+fn connect_deferred(job: &Job, shared: &Shared) -> Result<(), String> {
+    let pending_plugins = shared
+        .plugins
+        .lock()
+        .map_err(|_| "plugin lock poisoned")?
+        .pending_configs();
+    let mcp_count = job.mcp.len();
+    if mcp_count == 0 && pending_plugins.is_empty() {
+        return Ok(());
+    }
+    let mut configs = Vec::with_capacity(mcp_count + pending_plugins.len());
+    for config in &job.mcp {
+        configs.push(McpConfig {
+            name: config.name.clone(),
+            command: config.command.clone(),
+            allowed_tools: config.allowed_tools.clone(),
+            timeout_seconds: config.timeout_seconds,
+        });
+    }
+    let mut plugin_indices = Vec::with_capacity(pending_plugins.len());
+    for (index, config) in pending_plugins {
+        plugin_indices.push(index);
+        configs.push(config);
+    }
+    let mut clients = crate::mcp::connect_many(&configs, |index, error| {
+        if index < mcp_count {
+            error
+        } else {
+            format!("plugin {} connect: {error}", configs[index].name)
+        }
+    })?;
+    let plugin_clients = clients.split_off(mcp_count);
+    let mut servers = Vec::with_capacity(mcp_count);
+    let mut qualified_names = std::collections::HashSet::new();
+    for (config, client) in job.mcp.iter().zip(clients) {
+        for tool in client.schemas() {
+            let name = tool["function"]["name"]
+                .as_str()
+                .ok_or("MCP tool missing function name")?;
+            let qualified = format!("mcp__{}__{name}", config.name);
+            if !qualified_names.insert(qualified.clone()) {
+                return Err(format!("duplicate MCP qualified tool name: {qualified}"));
+            }
+            if qualified.len() > 64
+                || !qualified
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                return Err(
+                    "MCP tool name cannot be represented by model function protocol".into(),
+                );
+            }
+        }
+        servers.push((config.name.clone(), client));
+    }
+    *shared.mcp.lock().map_err(|_| "MCP lock poisoned")? = servers;
+    shared
+        .plugins
+        .lock()
+        .map_err(|_| "plugin lock poisoned")?
+        .attach_clients(plugin_indices.into_iter().zip(plugin_clients).collect());
+    Ok(())
+}
+
 fn run_agents(
     job: &Job,
     client: &ChatClient,
@@ -899,6 +934,7 @@ fn run_agents(
             json!({"status":"already_verified","candidate":shared.workspace.root,"run_dir":run_dir,"strategy":strategy,"baseline":baseline,"policy_updated":false,"limitations":["Baseline passed the supplied verifier; no model invocation performed. Approved host hooks may execute independently.","Passing this verifier does not establish universal equivalence."]}),
         );
     }
+    connect_deferred(job, shared)?;
     let inventory =
         serde_json::to_string(&shared.workspace.inventory).map_err(|e| e.to_string())?;
     let mut task=format!("User task:\n{}\n\nCandidate absolute path (only this copy may be changed): {}\nInitial artifact inventory:\n{}\nSource IDs are relative_path#sha256. Never edit or weaken the external verifier. Inspect behavior before changes.\nBaseline verifier result:\n{}",job.task,shared.workspace.root.display(),inventory,serde_json::to_string(&baseline).map_err(|e|e.to_string())?);

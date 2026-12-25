@@ -4,11 +4,44 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::{io::AsRawFd, process::CommandExt};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const MAX_BYTES: usize = 2 * 1024 * 1024;
+const MAX_PARALLEL_CONNECT: usize = 24;
 pub const DEFAULT_TIMEOUT_SECONDS: u64 = 30;
+
+enum ConnectError {
+    Failed(String),
+    Aborted,
+}
+impl From<String> for ConnectError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+impl From<&str> for ConnectError {
+    fn from(message: &str) -> Self {
+        Self::Failed(message.into())
+    }
+}
+impl ConnectError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Failed(message) => message,
+            Self::Aborted => "MCP startup aborted".into(),
+        }
+    }
+}
+fn check_abort(abort: Option<&AtomicBool>) -> Result<(), ConnectError> {
+    crate::cancel::check().map_err(ConnectError::Failed)?;
+    if abort.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+        return Err(ConnectError::Aborted);
+    }
+    Ok(())
+}
 
 /// Per-request deadline bound for one server: handshake, each discovery page
 /// set and each tool call. A slow analyzer gets a larger value in its own
@@ -39,6 +72,10 @@ pub struct McpClient {
 }
 impl McpClient {
     pub fn connect(config: &McpConfig) -> Result<Self, String> {
+        Self::connect_inner(config, None).map_err(ConnectError::into_message)
+    }
+    fn connect_inner(config: &McpConfig, abort: Option<&AtomicBool>) -> Result<Self, ConnectError> {
+        check_abort(abort)?;
         validate_timeout(config.timeout_seconds)?;
         let timeout = Duration::from_secs(config.timeout_seconds);
         let deadline = Instant::now() + timeout;
@@ -110,20 +147,21 @@ impl McpClient {
                 }
             })
             .map_err(|_| "MCP reader setup failed")?;
-        let init = client.request_inner("initialize", json!({"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"zeus","version":"0.1.0"}}), deadline)?;
+        let init = client.request_inner("initialize", json!({"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"zeus","version":"0.1.0"}}), deadline, abort)?;
         if init["protocolVersion"] != "2024-11-05" || !init["capabilities"]["tools"].is_object() {
             return Err("unsupported MCP initialization".into());
         }
         client.send_until(
             json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
             deadline,
+            abort,
         )?;
         let mut cursors = std::collections::HashSet::new();
         let mut names = std::collections::HashSet::new();
         let mut params = json!({});
         let mut discovery_bytes = 0;
         for _ in 0..64 {
-            let result = client.request_inner("tools/list", params, deadline)?;
+            let result = client.request_inner("tools/list", params, deadline, abort)?;
             discovery_bytes += serde_json::to_vec(&result)
                 .map_err(|_| "invalid MCP tool list")?
                 .len();
@@ -186,7 +224,12 @@ impl McpClient {
         }
         Ok(result)
     }
-    fn send_until(&mut self, message: Value, deadline: Instant) -> Result<(), String> {
+    fn send_until(
+        &mut self,
+        message: Value,
+        deadline: Instant,
+        abort: Option<&AtomicBool>,
+    ) -> Result<(), ConnectError> {
         if self.stopped {
             return Err("MCP connection closed".into());
         }
@@ -197,7 +240,7 @@ impl McpClient {
         }
         let mut remaining = bytes.as_slice();
         while !remaining.is_empty() {
-            crate::cancel::check()?;
+            check_abort(abort)?;
             if Instant::now() >= deadline {
                 return Err("MCP request timed out".into());
             }
@@ -214,7 +257,9 @@ impl McpClient {
         Ok(())
     }
     fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
-        let result = self.request_inner(method, params, Instant::now() + self.timeout);
+        let result = self
+            .request_inner(method, params, Instant::now() + self.timeout, None)
+            .map_err(ConnectError::into_message);
         if result.is_err() {
             self.stop();
         }
@@ -225,25 +270,27 @@ impl McpClient {
         method: &str,
         params: Value,
         deadline: Instant,
-    ) -> Result<Value, String> {
+        abort: Option<&AtomicBool>,
+    ) -> Result<Value, ConnectError> {
         let id = self.next_id;
         self.next_id += 1;
         self.send_until(
             json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}),
             deadline,
+            abort,
         )?;
         let mut received = 0;
         loop {
-            crate::cancel::check()?;
+            check_abort(abort)?;
             let remaining = deadline
                 .checked_duration_since(Instant::now())
                 .ok_or("MCP request timed out")?;
-            // Wake periodically so a cancellation signal is honored mid-wait.
+            // Wake periodically so a cancellation signal or sibling failure is honored mid-wait.
             let line = match self
                 .stdout
                 .as_ref()
                 .ok_or("MCP connection closed")?
-                .recv_timeout(remaining.min(Duration::from_millis(100)))
+                .recv_timeout(remaining.min(Duration::from_millis(50)))
             {
                 Ok(line) => line?,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -293,4 +340,113 @@ impl Drop for McpClient {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// Connects a batch of MCP servers concurrently with bounded parallelism,
+/// returning clients in exact input order. Any failure or cancellation aborts
+/// in-flight siblings and drops all already-connected clients cleanly.
+pub(crate) fn connect_many(
+    configs: &[McpConfig],
+    format_error: impl Fn(usize, String) -> String + Sync,
+) -> Result<Vec<McpClient>, String> {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    if configs.is_empty() {
+        return Ok(Vec::new());
+    }
+    if configs.len() == 1 {
+        crate::cancel::check()?;
+        let client = McpClient::connect(&configs[0]).map_err(|e| format_error(0, e))?;
+        return Ok(vec![client]);
+    }
+    struct Queue {
+        next: usize,
+        results: Vec<Option<Result<McpClient, ConnectError>>>,
+    }
+    let abort = AtomicBool::new(false);
+    let queue = Mutex::new(Queue {
+        next: 0,
+        results: (0..configs.len()).map(|_| None).collect(),
+    });
+    let workers = configs.len().min(MAX_PARALLEL_CONNECT);
+    let mut launch_error = None;
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let (queue, abort) = (&queue, &abort);
+            match std::thread::Builder::new()
+                .name("mcp-connect".into())
+                .spawn_scoped(scope, move || loop {
+                    let index = {
+                        let Ok(mut state) = queue.lock() else {
+                            abort.store(true, Ordering::SeqCst);
+                            return;
+                        };
+                        if abort.load(Ordering::SeqCst) || state.next == configs.len() {
+                            return;
+                        }
+                        let index = state.next;
+                        state.next += 1;
+                        index
+                    };
+                    let result = catch_unwind(AssertUnwindSafe(|| {
+                        McpClient::connect_inner(&configs[index], Some(abort))
+                    }))
+                    .unwrap_or_else(|_| Err(ConnectError::Failed("MCP connect panicked".into())));
+                    if result.is_err() {
+                        abort.store(true, Ordering::SeqCst);
+                    }
+                    if let Ok(mut state) = queue.lock() {
+                        state.results[index] = Some(result);
+                    }
+                }) {
+                Ok(handle) => handles.push(handle),
+                Err(error) => {
+                    abort.store(true, Ordering::SeqCst);
+                    launch_error = Some(format!("cannot start MCP connect worker: {error}"));
+                    break;
+                }
+            }
+        }
+        for handle in handles {
+            let _ = handle.join();
+        }
+    });
+    let results = queue
+        .into_inner()
+        .map_err(|_| "MCP connect lock poisoned")?
+        .results;
+    if let Err(cancel_error) = crate::cancel::check() {
+        drop(results);
+        return Err(cancel_error);
+    }
+    let mut clients = Vec::with_capacity(configs.len());
+    let mut first_error = None;
+    let mut aborted = false;
+    for (index, slot) in results.into_iter().enumerate() {
+        match slot {
+            Some(Ok(client)) => clients.push(client),
+            Some(Err(ConnectError::Failed(message))) => {
+                if first_error.is_none() {
+                    first_error = Some(format_error(index, message));
+                }
+            }
+            Some(Err(ConnectError::Aborted)) | None => {
+                aborted = true;
+            }
+        }
+    }
+    if let Some(error) = first_error {
+        drop(clients);
+        return Err(error);
+    }
+    if let Some(error) = launch_error {
+        drop(clients);
+        return Err(error);
+    }
+    if aborted {
+        drop(clients);
+        return Err("MCP startup aborted".into());
+    }
+    Ok(clients)
 }
