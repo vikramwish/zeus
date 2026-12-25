@@ -566,9 +566,10 @@ impl ToolHost for MultiTurnHost {
     fn call(&self, _: &str, args: Value) -> Result<Value, String> {
         let mut count = self.calls.lock().unwrap();
         *count += 1;
+        let step = args["step"].as_u64().unwrap_or(0);
         Ok(json!({
             "step": args["step"],
-            "data": "x".repeat(self.payload_bytes),
+            "data": format!("SENTINEL_STEP_{step}:{}", "x".repeat(self.payload_bytes)),
         }))
     }
     fn compaction_threshold(&self) -> usize {
@@ -685,33 +686,97 @@ fn multi_turn_64_with_tool_calls_and_replay_metadata() {
     }
 }
 
+fn tool_output_for_call<'a>(protocol: Protocol, body: &'a Value, call_id: &str) -> &'a str {
+    match protocol {
+        Protocol::Responses => body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["type"] == "function_call_output" && item["call_id"] == call_id)
+            .unwrap()["output"]
+            .as_str()
+            .unwrap(),
+        Protocol::Anthropic => body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|m| {
+                m["content"].as_array().and_then(|blocks| {
+                    blocks
+                        .iter()
+                        .find(|b| b["type"] == "tool_result" && b["tool_use_id"] == call_id)
+                })
+            })
+            .unwrap()["content"]
+            .as_str()
+            .unwrap(),
+        Protocol::ChatCompletions => body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "tool" && m["tool_call_id"] == call_id)
+            .unwrap()["content"]
+            .as_str()
+            .unwrap(),
+    }
+}
+
+fn tool_call_reply(protocol: Protocol, turn: usize) -> String {
+    let call_id = format!("c{turn}");
+    let args = json!({"path": "a", "step": turn});
+    match protocol {
+        Protocol::Responses => completed(json!([
+            {"type":"function_call","id":format!("f{turn}"),"status":"completed","call_id":call_id,"name":"inspect","arguments":args.to_string()}
+        ])),
+        Protocol::Anthropic => anthropic(
+            json!([{"type":"tool_use","id":call_id,"name":"inspect","input":args}]),
+            "tool_use",
+        ),
+        Protocol::ChatCompletions => json!({
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": call_id,
+                        "type": "function",
+                        "function": {"name": "inspect", "arguments": args.to_string()}
+                    }]
+                }
+            }]
+        })
+        .to_string(),
+    }
+}
+
+fn finished_reply(protocol: Protocol) -> String {
+    match protocol {
+        Protocol::Responses => completed(text_output()),
+        Protocol::Anthropic => anthropic(json!([{"type":"text","text":"finished"}]), "end_turn"),
+        Protocol::ChatCompletions => json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "finished"}
+            }]
+        })
+        .to_string(),
+    }
+}
+
 #[test]
 fn compaction_refreshes_elided_tool_results_across_protocols() {
     const TURNS: usize = 8;
-    for protocol in [Protocol::Responses, Protocol::Anthropic] {
+    for protocol in [
+        Protocol::Responses,
+        Protocol::Anthropic,
+        Protocol::ChatCompletions,
+    ] {
         let mut replies = Vec::with_capacity(TURNS);
         for turn in 1..TURNS {
-            let call_id = format!("c{turn}");
-            let reply = if protocol == Protocol::Responses {
-                completed(json!([
-                    {"type":"function_call","id":format!("f{turn}"),"status":"completed","call_id":call_id,"name":"inspect","arguments":json!({"path":"a","step":turn}).to_string()}
-                ]))
-            } else {
-                anthropic(
-                    json!([{"type":"tool_use","id":call_id,"name":"inspect","input":{"path":"a","step":turn}}]),
-                    "tool_use",
-                )
-            };
-            replies.push((200, reply));
+            replies.push((200, tool_call_reply(protocol, turn)));
         }
-        replies.push((
-            200,
-            if protocol == Protocol::Responses {
-                completed(text_output())
-            } else {
-                anthropic(json!([{"type":"text","text":"finished"}]), "end_turn")
-            },
-        ));
+        replies.push((200, finished_reply(protocol)));
         let server = Fixture::new(replies);
         let host = MultiTurnHost {
             tool_count: 1,
@@ -722,35 +787,97 @@ fn compaction_refreshes_elided_tool_results_across_protocols() {
         let result = agent::run(&server.client(protocol), &host, "s", "t", TURNS).unwrap();
         assert_eq!(result.text, "finished");
         let requests = server.requests.lock().unwrap();
-        let (_, last_body) = requests.last().unwrap();
-        let first_tool_output = if protocol == Protocol::Responses {
-            last_body["input"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|item| item["type"] == "function_call_output" && item["call_id"] == "c1")
-                .unwrap()["output"]
-                .as_str()
-                .unwrap()
-        } else {
-            last_body["messages"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find_map(|m| {
-                    m["content"].as_array().and_then(|blocks| {
-                        blocks
-                            .iter()
-                            .find(|b| b["type"] == "tool_result" && b["tool_use_id"] == "c1")
-                    })
-                })
-                .unwrap()["content"]
-                .as_str()
-                .unwrap()
-        };
+        assert_eq!(requests.len(), TURNS);
+
+        // Before compaction, c1 carried its full sentinel payload.
         assert!(
-            first_tool_output.starts_with("{\"elided\":true"),
-            "expected compacted tool result in wire payload for {protocol:?}, got: {first_tool_output}"
+            tool_output_for_call(protocol, &requests[1].1, "c1").contains("SENTINEL_STEP_1:"),
+            "expected unelided c1 payload before compaction for {protocol:?}"
+        );
+
+        let (_, last_body) = requests.last().unwrap();
+        let last_wire = last_body.to_string();
+        // 7 tool calls with PROTECT_LAST_TOOL_RESULTS = 4 elides c1..=c3 and keeps c4..=c7.
+        for elided_step in 1..=3 {
+            let call_id = format!("c{elided_step}");
+            let output = tool_output_for_call(protocol, last_body, &call_id);
+            assert!(
+                output.starts_with("{\"elided\":true"),
+                "expected compacted tool result for {call_id} in {protocol:?}, got: {output}"
+            );
+            let sentinel = format!("SENTINEL_STEP_{elided_step}:");
+            assert!(
+                !last_wire.contains(&sentinel),
+                "elided content {sentinel} must not be replayed in {protocol:?}"
+            );
+        }
+        for protected_step in 4..TURNS {
+            let call_id = format!("c{protected_step}");
+            let output = tool_output_for_call(protocol, last_body, &call_id);
+            let sentinel = format!("SENTINEL_STEP_{protected_step}:");
+            assert!(
+                output.contains(&sentinel),
+                "protected tool result {call_id} lost its content in {protocol:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn provider_overflow_compaction_invalidates_cached_tool_results_across_protocols() {
+    for protocol in [
+        Protocol::Responses,
+        Protocol::Anthropic,
+        Protocol::ChatCompletions,
+    ] {
+        let replies = vec![
+            (200, tool_call_reply(protocol, 1)),
+            (200, tool_call_reply(protocol, 2)),
+            (
+                400,
+                json!({"error": {"message": "context_length_exceeded: prompt is too long"}})
+                    .to_string(),
+            ),
+            (200, finished_reply(protocol)),
+        ];
+        let server = Fixture::new(replies);
+        let host = MultiTurnHost {
+            tool_count: 1,
+            payload_bytes: 16 * 1024,
+            compaction_limit: 4 * 1024 * 1024,
+            calls: Mutex::new(0),
+        };
+        let result = agent::run(&server.client(protocol), &host, "s", "t", 5).unwrap();
+        assert_eq!(result.text, "finished");
+
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            4,
+            "expected one overflow retry for {protocol:?}"
+        );
+
+        // Request 3 (index 2) was serialized and validated in RequestSession before the 400.
+        let overflow_wire = requests[2].1.to_string();
+        assert!(overflow_wire.contains("SENTINEL_STEP_1:"));
+        assert!(overflow_wire.contains("SENTINEL_STEP_2:"));
+
+        // Request 4 (index 3) is the immediate retry after overflow compaction (keep_last = 1).
+        let retry_body = &requests[3].1;
+        let retry_wire = retry_body.to_string();
+        let c1_output = tool_output_for_call(protocol, retry_body, "c1");
+        assert!(
+            c1_output.starts_with("{\"elided\":true"),
+            "expected c1 to be elided on overflow retry for {protocol:?}, got: {c1_output}"
+        );
+        assert!(
+            !retry_wire.contains("SENTINEL_STEP_1:"),
+            "elided c1 content was replayed on overflow retry for {protocol:?}"
+        );
+        let c2_output = tool_output_for_call(protocol, retry_body, "c2");
+        assert!(
+            c2_output.contains("SENTINEL_STEP_2:"),
+            "most recent tool result c2 must survive overflow compaction for {protocol:?}"
         );
     }
 }

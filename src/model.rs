@@ -1669,4 +1669,154 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn session_invalidation_after_compaction_matches_unprepared_serialization() {
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "tool_0",
+                "description": "Inspect a file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"]
+                }
+            }
+        })];
+
+        for protocol in [
+            Protocol::Responses,
+            Protocol::Anthropic,
+            Protocol::ChatCompletions,
+        ] {
+            let client =
+                ChatClient::with_protocol("http://127.0.0.1:9/v1", "test-model", None, protocol)
+                    .unwrap();
+            let prepared = client.prepare_tools(&tools).unwrap();
+            let mut session = RequestSession::new();
+            let mut messages = vec![
+                json!({"role": "system", "content": "system"}),
+                json!({"role": "user", "content": "task"}),
+            ];
+
+            let sentinels = [
+                "ELIDED_SENTINEL_TURN_1",
+                "ELIDED_SENTINEL_TURN_2",
+                "PROTECTED_SENTINEL_TURN_3",
+            ];
+            for (idx, sentinel) in sentinels.iter().enumerate() {
+                let turn = idx + 1;
+                let call_id = format!("c{turn}");
+                let args = json!({"path": format!("file_{turn}.rs")});
+                let assistant = match protocol {
+                    Protocol::Responses => json!({
+                        "role": "assistant",
+                        "content": format!("step {turn}"),
+                        "tool_calls": [{
+                            "id": call_id,
+                            "type": "function",
+                            "function": {"name": "tool_0", "arguments": args.to_string()}
+                        }],
+                        "_responses_output": [
+                            {"type": "message", "id": format!("m{turn}"), "status": "completed", "role": "assistant", "phase": "commentary", "content": [{"type": "output_text", "text": format!("step {turn}"), "annotations": []}]},
+                            {"type": "function_call", "id": format!("f{turn}"), "status": "completed", "call_id": call_id, "name": "tool_0", "arguments": args.to_string()}
+                        ]
+                    }),
+                    Protocol::Anthropic => json!({
+                        "role": "assistant",
+                        "content": format!("step {turn}"),
+                        "tool_calls": [{
+                            "id": call_id,
+                            "type": "function",
+                            "function": {"name": "tool_0", "arguments": args.to_string()}
+                        }],
+                        "_anthropic_content": [
+                            {"type": "text", "text": format!("step {turn}")},
+                            {"type": "tool_use", "id": call_id, "name": "tool_0", "input": args}
+                        ]
+                    }),
+                    Protocol::ChatCompletions => json!({
+                        "role": "assistant",
+                        "content": format!("step {turn}"),
+                        "tool_calls": [{
+                            "id": call_id,
+                            "type": "function",
+                            "function": {"name": "tool_0", "arguments": args.to_string()}
+                        }]
+                    }),
+                };
+                messages.push(assistant);
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": json!({"data": sentinel}).to_string()
+                }));
+            }
+
+            let before = client
+                .serialize_request(&messages, &prepared, Some(&mut session))
+                .unwrap();
+            let before_str = String::from_utf8(before).unwrap();
+            for sentinel in sentinels {
+                assert!(before_str.contains(sentinel));
+            }
+            for index in 0..messages.len() {
+                assert!(session.is_validated(index));
+            }
+
+            // Simulate in-place compaction of the first two tool results (indices 3 and 5).
+            for index in [3usize, 5usize] {
+                let omitted = messages[index]["content"].as_str().unwrap().len();
+                let placeholder = json!({
+                    "elided": true,
+                    "omitted_bytes": omitted,
+                    "note": "earlier tool result removed to fit the context window; call the tool again if its content is needed"
+                });
+                messages[index] = json!({
+                    "role": "tool",
+                    "tool_call_id": messages[index]["tool_call_id"],
+                    "content": placeholder.to_string()
+                });
+            }
+            session.invalidate_tool_results();
+
+            // Non-tool entries stay validated; tool entries are invalidated.
+            for index in [0usize, 1, 2, 4, 6] {
+                assert!(
+                    session.is_validated(index),
+                    "non-tool index {index} should remain validated for {protocol:?}"
+                );
+            }
+            for index in [3usize, 5, 7] {
+                assert!(
+                    !session.is_validated(index),
+                    "tool index {index} should be invalidated for {protocol:?}"
+                );
+            }
+
+            let after = client
+                .serialize_request(&messages, &prepared, Some(&mut session))
+                .unwrap();
+            let uncached = client
+                .serialize_request(&messages, &prepared, None)
+                .unwrap();
+            assert_eq!(after, uncached);
+
+            let after_str = String::from_utf8(after).unwrap();
+            assert!(
+                !after_str.contains("ELIDED_SENTINEL_TURN_1"),
+                "elided turn 1 content leaked in {protocol:?}"
+            );
+            assert!(
+                !after_str.contains("ELIDED_SENTINEL_TURN_2"),
+                "elided turn 2 content leaked in {protocol:?}"
+            );
+            assert!(after_str.contains("PROTECTED_SENTINEL_TURN_3"));
+            assert!(after_str.contains("elided"));
+            for index in [3usize, 5, 7] {
+                assert!(session.is_validated(index));
+            }
+        }
+    }
 }
