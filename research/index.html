@@ -196,18 +196,18 @@
             <div class="gantt-grid">
               <div class="gantt-panel">
                 <div class="gantt-title">
-                  <span>Work-Conserving FIFO Queue (<code>run_tasks</code>)</span>
+                  <span id="fifo-gantt-title">Work-Conserving FIFO Queue (<code>run_tasks</code>)</span>
                   <span class="pill pill-pass" id="fifo-badge">—</span>
                 </div>
-                <div class="gantt-scroll" id="fifo-gantt"></div>
+                <div class="gantt-scroll" id="fifo-gantt" tabindex="0" role="region" aria-labelledby="fifo-gantt-title"></div>
               </div>
 
               <div class="gantt-panel">
                 <div class="gantt-title">
-                  <span>Synchronous Wave Barrier (<code>chunks(k)</code>)</span>
+                  <span id="barrier-gantt-title">Synchronous Wave Barrier (<code>chunks(k)</code>)</span>
                   <span class="pill pill-info" id="barrier-badge">—</span>
                 </div>
-                <div class="gantt-scroll" id="barrier-gantt"></div>
+                <div class="gantt-scroll" id="barrier-gantt" tabindex="0" role="region" aria-labelledby="barrier-gantt-title"></div>
               </div>
             </div>
 
@@ -355,7 +355,7 @@ src/c.rs</textarea>
               <button type="button" class="btn btn-subtle" id="ucb-btn-reset">Reset (0, 0)</button>
             </div>
 
-            <pre id="ucb-log" class="log-box" aria-label="UCB1 reward audit trace"></pre>
+            <pre id="ucb-log" class="log-box" tabindex="0" role="log" aria-live="polite" aria-label="UCB1 reward audit trace"></pre>
           </div>
 
           <!-- Sub-panel B: Zeus Judge -->
