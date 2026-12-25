@@ -11,6 +11,7 @@ use std::{
         io::{AsRawFd, FromRawFd},
     },
     path::{Component, Path},
+    sync::Mutex,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -48,10 +49,20 @@ impl std::fmt::Display for AuthError {
 impl std::error::Error for AuthError {}
 type Result<T> = std::result::Result<T, AuthError>;
 const MAX_JSON: u64 = 1024 * 1024;
+const REFRESH_LEASE_SECS: u64 = 25;
+const REFRESH_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const JWKS_CACHE_TTL: Duration = Duration::from_secs(300);
+
+struct JwksCache {
+    fetched_at: Instant,
+    keys: Vec<Jwk>,
+}
 
 /// Not Debug: even internal state must not accidentally print credentials.
 pub struct AuthStore {
     dir: File,
+    agent: ureq::Agent,
+    jwks_cache: Mutex<Option<JwksCache>>,
     #[cfg(test)]
     test_base: Option<String>,
     #[cfg(test)]
@@ -61,16 +72,18 @@ pub struct AuthStore {
 struct Saved {
     host_id: String,
     #[serde(default)]
+    generation: u64,
+    #[serde(default)]
     registration: Option<Registration>,
     #[serde(default)]
     credentials: Option<Credentials>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Registration {
     client_id: String,
     subject: String,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Credentials {
     access_token: String,
     refresh_token: String,
@@ -81,6 +94,10 @@ struct Credentials {
     nonce: String,
     #[serde(default)]
     refresh_pending: bool,
+    #[serde(default)]
+    refresh_started_at: Option<u64>,
+    #[serde(default)]
+    refresh_failed: bool,
 }
 /// Contains no tokens, email, subject, client ID, or host identifier.
 #[derive(Debug, Serialize)]
@@ -238,20 +255,32 @@ impl AuthStore {
         }
         let store = Self {
             dir,
+            agent: build_agent(),
+            jwks_cache: Mutex::new(None),
             #[cfg(test)]
             test_base: None,
             #[cfg(test)]
             callback_timeout: Duration::from_secs(300),
         };
-        let _lock = store.lock()?;
-        if store.open("auth.json")?.is_none() {
-            store.save(&Saved {
-                host_id: host_id()?,
-                registration: None,
-                credentials: None,
-            })?;
-        }
-        let saved = store.load()?;
+        let saved = {
+            let _lock = store.lock_shared()?;
+            match store.open("auth.json")? {
+                Some(_) => store.load()?,
+                None => {
+                    drop(_lock);
+                    let _ex_lock = store.lock_exclusive()?;
+                    if store.open("auth.json")?.is_none() {
+                        store.save(&Saved {
+                            host_id: host_id()?,
+                            generation: 0,
+                            registration: None,
+                            credentials: None,
+                        })?;
+                    }
+                    store.load()?
+                }
+            }
+        };
         if !saved.host_id.starts_with("urn:uuid:") || saved.host_id.len() != 45 {
             return Err(AuthError::Storage);
         }
@@ -272,7 +301,13 @@ impl AuthStore {
         safe_file(&file)?;
         Ok(Some(file))
     }
-    fn lock(&self) -> Result<File> {
+    fn lock_shared(&self) -> Result<File> {
+        self.lock_with(libc::LOCK_SH)
+    }
+    fn lock_exclusive(&self) -> Result<File> {
+        self.lock_with(libc::LOCK_EX)
+    }
+    fn lock_with(&self, mode: libc::c_int) -> Result<File> {
         let m = self.dir.metadata().map_err(|_| AuthError::Storage)?;
         if m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o777 != 0o700 {
             return Err(AuthError::Storage);
@@ -292,7 +327,7 @@ impl AuthStore {
         safe_file(&file)?;
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            if unsafe { libc::flock(file.as_raw_fd(), mode | libc::LOCK_NB) } == 0 {
                 return Ok(file);
             }
             if std::io::Error::last_os_error().raw_os_error() != Some(libc::EWOULDBLOCK) {
@@ -303,6 +338,40 @@ impl AuthStore {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+    fn agent(&self) -> &ureq::Agent {
+        &self.agent
+    }
+    fn jwks_key(&self, kid: &str) -> Result<Jwk> {
+        {
+            let cache = self.jwks_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = cache.as_ref() {
+                if entry.fetched_at.elapsed() < JWKS_CACHE_TTL {
+                    let candidates: Vec<_> = entry.keys.iter().filter(|k| k.kid == kid).collect();
+                    if candidates.len() == 1 {
+                        return Ok(candidates[0].clone());
+                    }
+                    if candidates.len() > 1 {
+                        return Err(AuthError::InvalidToken);
+                    }
+                }
+            }
+        }
+        let keys: Jwks = response(self.agent.get(&self.endpoint(JWKS)).call())?;
+        let candidates: Vec<_> = keys.keys.iter().filter(|k| k.kid == kid).collect();
+        let selected = if candidates.len() == 1 {
+            Ok(candidates[0].clone())
+        } else {
+            Err(AuthError::InvalidToken)
+        };
+        {
+            let mut cache = self.jwks_cache.lock().unwrap_or_else(|e| e.into_inner());
+            *cache = Some(JwksCache {
+                fetched_at: Instant::now(),
+                keys: keys.keys,
+            });
+        }
+        selected
     }
     fn load(&self) -> Result<Saved> {
         let file = self.open("auth.json")?.ok_or(AuthError::Storage)?;
@@ -387,7 +456,7 @@ impl AuthStore {
         }
     }
 }
-fn agent() -> ureq::Agent {
+fn build_agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
         .try_proxy_from_env(false)
         .redirects(0)
@@ -455,7 +524,7 @@ struct Claims {
     nbf: Option<u64>,
     at_hash: Option<String>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Jwk {
     kty: String,
     kid: String,
@@ -494,12 +563,7 @@ fn id_claims(
     if header.alg != "RS256" || !header.crit.is_empty() || header.b64 == Some(false) {
         return Err(AuthError::InvalidToken);
     }
-    let keys: Jwks = response(agent().get(&store.endpoint(JWKS)).call())?;
-    let candidates: Vec<_> = keys.keys.iter().filter(|k| k.kid == header.kid).collect();
-    if candidates.len() != 1 {
-        return Err(AuthError::InvalidToken);
-    }
-    let key = candidates[0];
+    let key = store.jwks_key(&header.kid)?;
     if key.kty != "RSA"
         || key.alg.as_deref().is_some_and(|a| a != "RS256")
         || key.usage.as_deref().is_some_and(|v| v != "sig")
@@ -586,6 +650,8 @@ fn credentials(
         earliest_refresh_at,
         nonce,
         refresh_pending: false,
+        refresh_started_at: None,
+        refresh_failed: false,
     })
 }
 fn opaque_token(s: &str) -> bool {
@@ -599,10 +665,9 @@ fn issued_client(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 fn summary(saved: &Saved) -> AuthStatus {
-    let usable = saved
-        .credentials
-        .as_ref()
-        .is_some_and(|c| !c.refresh_pending && subscription(&c.scopes).is_ok());
+    let usable = saved.credentials.as_ref().is_some_and(|c| {
+        !c.refresh_pending && !c.refresh_failed && subscription(&c.scopes).is_ok()
+    });
     AuthStatus {
         signed_in: usable,
         needs_login: !usable,
@@ -619,14 +684,15 @@ fn summary(saved: &Saved) -> AuthStatus {
     }
 }
 pub fn status(store: &AuthStore) -> Result<AuthStatus> {
-    let _lock = store.lock()?;
+    let _lock = store.lock_shared()?;
     Ok(summary(&store.load()?))
 }
 /// Local logout only. Remote revocation is not confirmed; host/registration survive.
 pub fn logout(store: &AuthStore) -> Result<()> {
-    let _lock = store.lock()?;
+    let _lock = store.lock_exclusive()?;
     let mut saved = store.load()?;
     saved.credentials = None;
+    saved.generation = saved.generation.wrapping_add(1);
     store.save(&saved)
 }
 
@@ -752,12 +818,15 @@ pub fn login<F>(store: &AuthStore, mode: LoginMode, present: F) -> Result<AuthSt
 where
     F: FnOnce(&str) -> Result<()>,
 {
-    let _lock = store.lock()?;
-    let mut saved = store.load()?;
-    let registered = if mode == LoginMode::Continue {
-        saved.registration.as_ref()
-    } else {
-        None
+    let (host_id, registered, _snapshot_generation) = {
+        let _lock = store.lock_shared()?;
+        let saved = store.load()?;
+        let registered = if mode == LoginMode::Continue {
+            saved.registration.clone()
+        } else {
+            None
+        };
+        (saved.host_id, registered, saved.generation)
     };
     let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|_| AuthError::Callback)?;
     listener
@@ -777,13 +846,14 @@ where
     ));
     let mut url = url::Url::parse(&store.endpoint(AUTHORIZE)).map_err(|_| AuthError::Network)?;
     let client = registered
+        .as_ref()
         .map(|r| r.client_id.as_str())
         .unwrap_or("dynamic_agent_client");
     {
         let mut q = url.query_pairs_mut();
         for (k, v) in [
             ("client_id", client),
-            ("ext_agent_host_id", saved.host_id.as_str()),
+            ("ext_agent_host_id", host_id.as_str()),
             ("response_type", "code"),
             ("redirect_uri", redirect.as_str()),
             ("scope", SCOPE),
@@ -804,10 +874,10 @@ where
         &listener,
         &redirect,
         &state,
-        registered.map(|r| r.client_id.as_str()),
+        registered.as_ref().map(|r| r.client_id.as_str()),
         store.callback_limit(),
     )?;
-    let reply: TokenResponse = response(agent().post(&store.endpoint(TOKEN)).send_form(&[
+    let reply: TokenResponse = response(store.agent().post(&store.endpoint(TOKEN)).send_form(&[
         ("grant_type", "authorization_code"),
         ("client_id", &client),
         ("code", &code),
@@ -823,15 +893,25 @@ where
         true,
         &reply.access_token,
     )?;
-    if registered.is_some_and(|r| r.subject != claims.sub) {
+    if registered.as_ref().is_some_and(|r| r.subject != claims.sub) {
         return Err(AuthError::InvalidToken);
     }
     let tokens = credentials(reply, nonce, None)?;
+    let _lock = store.lock_exclusive()?;
+    let mut saved = store.load()?;
+    if mode == LoginMode::Continue {
+        if let Some(current) = &saved.registration {
+            if current.subject != claims.sub || current.client_id != client {
+                return Err(AuthError::InvalidToken);
+            }
+        }
+    }
     saved.registration = Some(Registration {
         client_id: client,
         subject: claims.sub,
     });
     saved.credentials = Some(tokens);
+    saved.generation = saved.generation.wrapping_add(1);
     store.save(&saved)?;
     Ok(summary(&saved))
 }
@@ -855,7 +935,8 @@ pub fn list_models(store: &AuthStore) -> Result<Vec<SubscriptionModel>> {
     }
     let token = access_token(store)?;
     let catalog: Catalog = response(
-        agent()
+        store
+            .agent()
             .get(&store.endpoint("https://api.openai.com/v1/models"))
             .set("Authorization", &format!("Bearer {}", token.as_str()))
             .call(),
@@ -884,53 +965,200 @@ pub fn list_models(store: &AuthStore) -> Result<Vec<SubscriptionModel>> {
         .collect()
 }
 
+fn is_fresh(c: &Credentials, time: u64) -> bool {
+    c.expires_at > time.saturating_add(60) || (time < c.earliest_refresh_at && time < c.expires_at)
+}
+
+fn lease_expired(started_at: Option<u64>, time: u64) -> bool {
+    match started_at {
+        Some(started) => time >= started.saturating_add(REFRESH_LEASE_SECS),
+        None => true,
+    }
+}
+
+struct ElectedRefresh {
+    claimed_generation: u64,
+    client_id: String,
+    subject: String,
+    old_credentials: Credentials,
+}
+
+enum RefreshRole {
+    Fresh(AccessToken),
+    Elected(Box<ElectedRefresh>),
+    WaitForPeer {
+        observed_generation: u64,
+        lease_started_at: u64,
+    },
+}
+
 pub fn access_token(store: &AuthStore) -> Result<AccessToken> {
-    let _lock = store.lock()?;
-    let mut saved = store.load()?;
-    let c = saved.credentials.as_mut().ok_or(AuthError::SignedOut)?;
-    subscription(&c.scopes)?;
-    if c.refresh_pending {
-        return Err(AuthError::Reauthorize);
-    }
-    let time = now()?;
-    if c.expires_at > time.saturating_add(60)
-        || (time < c.earliest_refresh_at && time < c.expires_at)
+    // Fast path: read-only shared lock when the token is already fresh or permanently failed.
     {
-        return Ok(AccessToken(c.access_token.clone()));
-    }
-    if time < c.earliest_refresh_at {
-        return Err(AuthError::Reauthorize);
-    }
-    // Durably journal BEFORE sending a rotating credential. A crash, ambiguous
-    // network outcome, invalid replacement, or failed final write must never
-    // cause reuse of the previous refresh token. Recovery is explicit login.
-    c.refresh_pending = true;
-    store.save(&saved)?;
-    let c = saved.credentials.as_ref().ok_or(AuthError::SignedOut)?;
-    let registration = saved.registration.as_ref().ok_or(AuthError::Reauthorize)?;
-    let reply: TokenResponse = response(agent().post(&store.endpoint(TOKEN)).send_form(&[
-        ("grant_type", "refresh_token"),
-        ("client_id", &registration.client_id),
-        ("refresh_token", &c.refresh_token),
-        ("resource", RESOURCE),
-    ]))
-    .map_err(|_| AuthError::Reauthorize)?;
-    if let Some(id) = &reply.id_token {
-        let claims = id_claims(
-            store,
-            id,
-            &registration.client_id,
-            &c.nonce,
-            false,
-            &reply.access_token,
-        )?;
-        if claims.sub != registration.subject {
-            return Err(AuthError::InvalidToken);
+        let _lock = store.lock_shared()?;
+        let saved = store.load()?;
+        let c = saved.credentials.as_ref().ok_or(AuthError::SignedOut)?;
+        subscription(&c.scopes)?;
+        if c.refresh_failed {
+            return Err(AuthError::Reauthorize);
+        }
+        let time = now()?;
+        if !c.refresh_pending {
+            if is_fresh(c, time) {
+                return Ok(AccessToken(c.access_token.clone()));
+            }
+            if time < c.earliest_refresh_at {
+                return Err(AuthError::Reauthorize);
+            }
+        } else if lease_expired(c.refresh_started_at, time) {
+            return Err(AuthError::Reauthorize);
         }
     }
-    let replacement = credentials(reply, c.nonce.clone(), Some(c))?;
-    let token = AccessToken(replacement.access_token.clone());
-    saved.credentials = Some(replacement);
-    store.save(&saved)?;
-    Ok(token)
+
+    // Slow path: briefly acquire exclusive lock to claim or observe an active refresh lease.
+    let role = {
+        let _lock = store.lock_exclusive()?;
+        let mut saved = store.load()?;
+        let registration = saved.registration.clone();
+        let c = saved.credentials.as_mut().ok_or(AuthError::SignedOut)?;
+        subscription(&c.scopes)?;
+        if c.refresh_failed {
+            return Err(AuthError::Reauthorize);
+        }
+        let time = now()?;
+        if c.refresh_pending {
+            if lease_expired(c.refresh_started_at, time) {
+                return Err(AuthError::Reauthorize);
+            }
+            RefreshRole::WaitForPeer {
+                observed_generation: saved.generation,
+                lease_started_at: c.refresh_started_at.unwrap_or(time),
+            }
+        } else if is_fresh(c, time) {
+            RefreshRole::Fresh(AccessToken(c.access_token.clone()))
+        } else if time < c.earliest_refresh_at {
+            return Err(AuthError::Reauthorize);
+        } else {
+            let registration = registration.ok_or(AuthError::Reauthorize)?;
+            // Durably journal the refresh lease BEFORE sending a rotating credential.
+            // Release session.lock before network I/O so concurrent readers/writers do not block.
+            let old_credentials = c.clone();
+            c.refresh_pending = true;
+            c.refresh_failed = false;
+            c.refresh_started_at = Some(time);
+            saved.generation = saved.generation.wrapping_add(1);
+            let claimed_generation = saved.generation;
+            store.save(&saved)?;
+            RefreshRole::Elected(Box::new(ElectedRefresh {
+                claimed_generation,
+                client_id: registration.client_id,
+                subject: registration.subject,
+                old_credentials,
+            }))
+        }
+    };
+
+    match role {
+        RefreshRole::Fresh(token) => Ok(token),
+        RefreshRole::WaitForPeer {
+            observed_generation,
+            lease_started_at,
+        } => {
+            let poll_deadline = Instant::now() + Duration::from_secs(REFRESH_LEASE_SECS);
+            loop {
+                std::thread::sleep(REFRESH_POLL_INTERVAL);
+                let _lock = store.lock_shared()?;
+                let saved = store.load()?;
+                let c = saved.credentials.as_ref().ok_or(AuthError::SignedOut)?;
+                subscription(&c.scopes)?;
+                if c.refresh_failed {
+                    return Err(AuthError::Reauthorize);
+                }
+                let time = now()?;
+                if !c.refresh_pending {
+                    if saved.generation != observed_generation && is_fresh(c, time) {
+                        return Ok(AccessToken(c.access_token.clone()));
+                    }
+                    if is_fresh(c, time) {
+                        return Ok(AccessToken(c.access_token.clone()));
+                    }
+                    return Err(AuthError::Reauthorize);
+                }
+                let started = c.refresh_started_at.or(Some(lease_started_at));
+                if lease_expired(started, time) || Instant::now() >= poll_deadline {
+                    return Err(AuthError::Reauthorize);
+                }
+            }
+        }
+        RefreshRole::Elected(elected) => {
+            let ElectedRefresh {
+                claimed_generation,
+                client_id,
+                subject,
+                old_credentials,
+            } = *elected;
+            let refresh_outcome: Result<Credentials> = (|| {
+                let reply: TokenResponse =
+                    response(store.agent().post(&store.endpoint(TOKEN)).send_form(&[
+                        ("grant_type", "refresh_token"),
+                        ("client_id", &client_id),
+                        ("refresh_token", &old_credentials.refresh_token),
+                        ("resource", RESOURCE),
+                    ]))
+                    .map_err(|_| AuthError::Reauthorize)?;
+                if let Some(id) = &reply.id_token {
+                    let claims = id_claims(
+                        store,
+                        id,
+                        &client_id,
+                        &old_credentials.nonce,
+                        false,
+                        &reply.access_token,
+                    )?;
+                    if claims.sub != subject {
+                        return Err(AuthError::InvalidToken);
+                    }
+                }
+                let nonce = old_credentials.nonce.clone();
+                credentials(reply, nonce, Some(&old_credentials))
+            })();
+
+            let _lock = store.lock_exclusive()?;
+            let mut saved = store.load()?;
+            if saved.generation != claimed_generation {
+                // Concurrent logout or login advanced the generation; discard stale refresh outcome.
+                return match saved.credentials.as_ref() {
+                    None => Err(AuthError::SignedOut),
+                    Some(c) => {
+                        subscription(&c.scopes)?;
+                        if !c.refresh_pending && !c.refresh_failed && is_fresh(c, now()?) {
+                            Ok(AccessToken(c.access_token.clone()))
+                        } else {
+                            Err(AuthError::Reauthorize)
+                        }
+                    }
+                };
+            }
+
+            match refresh_outcome {
+                Ok(replacement) => {
+                    let token = AccessToken(replacement.access_token.clone());
+                    saved.credentials = Some(replacement);
+                    saved.generation = saved.generation.wrapping_add(1);
+                    store.save(&saved)?;
+                    Ok(token)
+                }
+                Err(err) => {
+                    if let Some(c) = saved.credentials.as_mut() {
+                        c.refresh_pending = false;
+                        c.refresh_failed = true;
+                        c.refresh_started_at = None;
+                    }
+                    saved.generation = saved.generation.wrapping_add(1);
+                    store.save(&saved)?;
+                    Err(err)
+                }
+            }
+        }
+    }
 }
