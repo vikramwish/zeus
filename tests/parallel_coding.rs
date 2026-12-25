@@ -634,10 +634,9 @@ fn large_worker_reports_are_bounded_without_losing_audit_evidence() {
 fn worker_audit_events_project_lightweight_summaries_without_messages() {
     let mut run = Run::new(false);
     run.next().text(&plan().to_string());
-    let first = run.next();
-    let second = run.next();
-    assert_ne!(first.index(), second.index());
-    for request in [first, second] {
+    let round1 = [run.next(), run.next()];
+    assert_ne!(round1[0].index(), round1[1].index());
+    for request in round1 {
         let file = if request.index() == 0 {
             "a.txt"
         } else {
@@ -645,8 +644,9 @@ fn worker_audit_events_project_lightweight_summaries_without_messages() {
         };
         request.calls(vec![call("read-1", "read_file", json!({"path": file}))]);
     }
-    for _ in 0..2 {
-        let request = run.next();
+    let round2 = [run.next(), run.next()];
+    assert_ne!(round2[0].index(), round2[1].index());
+    for request in round2 {
         let hash = request.result()["sha256"].clone();
         let file = if request.index() == 0 {
             "a.txt"
@@ -659,8 +659,9 @@ fn worker_audit_events_project_lightweight_summaries_without_messages() {
             json!({"path": file, "old_string": "old", "new_string": "new", "expected_sha256": hash}),
         )]);
     }
-    for _ in 0..2 {
-        let request = run.next();
+    let round3 = [run.next(), run.next()];
+    assert_ne!(round3[0].index(), round3[1].index());
+    for request in round3 {
         assert!(request.result()["written"].is_string());
         let file = if request.index() == 0 {
             "a.txt"
