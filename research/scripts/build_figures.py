@@ -33,15 +33,18 @@ CARD_BG = "#FFFFFF"     # Crisp elevated card
 PANEL = "#ECE7DA"       # Stone secondary panel
 INK = "#15181E"         # Obsidian primary ink
 GRAPHITE = "#525760"    # Secondary body ink
-MUTED = "#7D838E"       # Muted captions & rules
+MUTED = "#7D838E"       # Decorative muted rules, brackets & borders
+MUTED_TEXT = "#565C66"  # Text-safe muted ink (>= 4.5:1 on PAPER/PANEL/CARD_BG)
 RULE = "#D4CCBA"        # Card & border stroke
 HAIR = "#EAE4D5"        # Subtle grid hairline
 
-BOLT = "#D93B21"        # Vermilion: Zeus bolt, capability boundary, rejections
+BOLT = "#D93B21"        # Decorative vermilion: Zeus bolt, capability boundary, strokes/fills
+BOLT_TEXT = "#B82D16"   # Text-safe vermilion ink (>= 4.5:1 on BOLT_SOFT/CARD_BG/PAPER/PANEL)
 BOLT_SOFT = "#FDF1EE"
 TEAL = "#156654"        # Emerald: Trust anchor, Seatbelt/bwrap, verified pass
 TEAL_SOFT = "#EEF6F3"
-OCHRE = "#B5760D"       # Amber: Infrastructure errors / timeouts (zero reward)
+OCHRE = "#B5760D"       # Decorative amber: strokes, fills & hatch patterns
+OCHRE_TEXT = "#8F5706"  # Text-safe amber ink (>= 4.5:1 on CARD_BG/OCHRE_SOFT/PAPER/PANEL)
 OCHRE_SOFT = "#FCF5E8"
 SLATE = "#28527D"       # Cobalt: Parallel workers, UCB exploration, handoffs
 SLATE_SOFT = "#EFF4F9"
@@ -51,6 +54,7 @@ NIGHT_CARD = "#141923"
 NIGHT_LINE = "#283040"
 NIGHT_TEXT = "#ECEFF4"
 NIGHT_MUTED = "#8F9AA8"
+NIGHT_BOLT = "#FF5A3C"  # Text-safe bright vermilion on NIGHT/NIGHT_CARD (>= 4.5:1)
 
 SERIF = "'Iowan Old Style', 'Charter', 'Palatino Linotype', Palatino, Georgia, serif"
 SANS = "-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', Helvetica, Arial, sans-serif"
@@ -58,6 +62,98 @@ MONO = "'SFMono-Regular', ui-monospace, Menlo, Consolas, 'Liberation Mono', mono
 
 REPORT_ID = "ZEUS · TECHNICAL REPORT TR-01"
 LOCAL_TZ = dt.timezone(dt.timedelta(hours=11))  # Commits and field runs occurred in AEDT
+
+WCAG_AA_MIN_CONTRAST = 4.5
+
+
+# ---------------------------------------------------------------- WCAG 2.2 Guard
+def _relative_luminance(hex_color: str) -> float:
+    """Compute WCAG 2.2 relative luminance for a #RRGGBB hex color."""
+    cleaned = hex_color.strip().lstrip("#")
+    if len(cleaned) != 6:
+        raise ValueError(f"Expected #RRGGBB hex color, got {hex_color!r}")
+    r, g, b = (int(cleaned[i:i + 2], 16) / 255.0 for i in (0, 2, 4))
+
+    def linearize(channel: float) -> float:
+        return channel / 12.92 if channel <= 0.04045 else ((channel + 0.055) / 1.055) ** 2.4
+
+    return 0.2126 * linearize(r) + 0.7152 * linearize(g) + 0.0722 * linearize(b)
+
+
+def contrast_ratio(fg: str, bg: str) -> float:
+    """Compute WCAG 2.2 contrast ratio (Technique G18) between two #RRGGBB colors."""
+    l1, l2 = _relative_luminance(fg), _relative_luminance(bg)
+    hi, lo = (l1, l2) if l1 >= l2 else (l2, l1)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def text_contrast_pairs() -> list[tuple[str, str, str]]:
+    """All registered text-on-surface token pairs enforced at >= 4.5:1 (WCAG 2.2 SC 1.4.3)."""
+    return [
+        ("INK on PAPER", INK, PAPER),
+        ("INK on CARD_BG", INK, CARD_BG),
+        ("INK on PANEL", INK, PANEL),
+        ("GRAPHITE on PAPER", GRAPHITE, PAPER),
+        ("GRAPHITE on CARD_BG", GRAPHITE, CARD_BG),
+        ("GRAPHITE on PANEL", GRAPHITE, PANEL),
+        ("GRAPHITE on TEAL_SOFT", GRAPHITE, TEAL_SOFT),
+        ("GRAPHITE on BOLT_SOFT", GRAPHITE, BOLT_SOFT),
+        ("GRAPHITE on SLATE_SOFT", GRAPHITE, SLATE_SOFT),
+        ("MUTED_TEXT on PAPER", MUTED_TEXT, PAPER),
+        ("MUTED_TEXT on PANEL", MUTED_TEXT, PANEL),
+        ("MUTED_TEXT on CARD_BG", MUTED_TEXT, CARD_BG),
+        ("MUTED_TEXT on TEAL_SOFT", MUTED_TEXT, TEAL_SOFT),
+        ("OCHRE_TEXT on CARD_BG", OCHRE_TEXT, CARD_BG),
+        ("OCHRE_TEXT on OCHRE_SOFT", OCHRE_TEXT, OCHRE_SOFT),
+        ("OCHRE_TEXT on PAPER", OCHRE_TEXT, PAPER),
+        ("OCHRE_TEXT on PANEL", OCHRE_TEXT, PANEL),
+        ("BOLT_TEXT on BOLT_SOFT", BOLT_TEXT, BOLT_SOFT),
+        ("BOLT_TEXT on CARD_BG", BOLT_TEXT, CARD_BG),
+        ("BOLT_TEXT on PAPER", BOLT_TEXT, PAPER),
+        ("BOLT_TEXT on PANEL", BOLT_TEXT, PANEL),
+        ("TEAL on TEAL_SOFT", TEAL, TEAL_SOFT),
+        ("TEAL on CARD_BG", TEAL, CARD_BG),
+        ("TEAL on PAPER", TEAL, PAPER),
+        ("SLATE on SLATE_SOFT", SLATE, SLATE_SOFT),
+        ("SLATE on CARD_BG", SLATE, CARD_BG),
+        ("SLATE on PANEL", SLATE, PANEL),
+        ("WHITE on BOLT", "#FFFFFF", BOLT),
+        ("WHITE on INK", "#FFFFFF", INK),
+        ("WHITE on SLATE", "#FFFFFF", SLATE),
+        ("WHITE on TEAL", "#FFFFFF", TEAL),
+        ("NIGHT_TEXT on NIGHT", NIGHT_TEXT, NIGHT),
+        ("NIGHT_TEXT on NIGHT_CARD", NIGHT_TEXT, NIGHT_CARD),
+        ("NIGHT_MUTED on NIGHT", NIGHT_MUTED, NIGHT),
+        ("NIGHT_MUTED on NIGHT_CARD", NIGHT_MUTED, NIGHT_CARD),
+        ("NIGHT_BOLT on NIGHT", NIGHT_BOLT, NIGHT),
+        ("NIGHT_BOLT on NIGHT_CARD", NIGHT_BOLT, NIGHT_CARD),
+    ]
+
+
+def validate_text_contrast(outputs: dict[str, str] | None = None) -> list[str]:
+    """Return WCAG 2.2 SC 1.4.3 / G18 contrast violations across tokens and generated SVGs."""
+    failures: list[str] = []
+    for label, fg, bg in text_contrast_pairs():
+        ratio = contrast_ratio(fg, bg)
+        if ratio < WCAG_AA_MIN_CONTRAST:
+            failures.append(
+                f"{label} ({fg} on {bg}): {ratio:.2f}:1 < {WCAG_AA_MIN_CONTRAST:.1f}:1"
+            )
+    if outputs is not None:
+        forbidden = {
+            MUTED.upper(): "MUTED (use MUTED_TEXT)",
+            OCHRE.upper(): "OCHRE (use OCHRE_TEXT)",
+            BOLT.upper(): "BOLT (use BOLT_TEXT or NIGHT_BOLT)",
+        }
+        for name, svg in outputs.items():
+            fills = re.findall(r'<text\b[^>]*\bfill="([^"]+)"', svg)
+            for fill in sorted({f.upper() for f in fills}):
+                if fill in forbidden:
+                    count = sum(1 for f in fills if f.upper() == fill)
+                    failures.append(
+                        f"{name}: {count} <text> node(s) use decorative {forbidden[fill]} ({fill})"
+                    )
+    return failures
 
 
 # ---------------------------------------------------------------- SVG Primitives
@@ -147,7 +243,7 @@ def journal_plate(n, title, w, h, body, subtitle="", note=""):
         rect(36, 30, 64, 24, BOLT, "none", 0, rx=4),
         mono(68, 46, f"FIG. {n}", 11.5, "#FFFFFF", "bold", anchor="middle", ls=1.4),
         t(114, 49, title, 21.5, INK, weight="bold"),
-        mono(w - 36, 46, REPORT_ID, 11, MUTED, anchor="end", ls=1.3),
+        mono(w - 36, 46, REPORT_ID, 11, MUTED_TEXT, anchor="end", ls=1.3),
         line(36, 66, w - 36, 66, INK, 1.2),
         line(36, 69.5, w - 36, 69.5, RULE, 0.7),
         body,
@@ -280,7 +376,7 @@ def fig_cover():
         rect(10, 10, w - 20, h - 20, "none", NIGHT_LINE, 1, rx=10),
 
         # Top header rule
-        mono(44, 44, "TECHNICAL REPORT TR-01  ·  SYSTEMS & VERIFICATION", 11.5, BOLT, "bold", ls=1.8),
+        mono(44, 44, "TECHNICAL REPORT TR-01  ·  SYSTEMS & VERIFICATION", 11.5, NIGHT_BOLT, "bold", ls=1.8),
         mono(w - 44, 44, "RUST 2021  ·  SEATBELT / BUBBLEWRAP  ·  STANDALONE RUNTIME", 11.5, NIGHT_MUTED, anchor="end", ls=1.3),
         line(44, 60, w - 44, 60, NIGHT_LINE, 1),
     ]
@@ -304,7 +400,7 @@ def fig_cover():
         cx = 46 + i * 132
         out.append(rect(cx, 412, 122, 86, NIGHT_CARD, NIGHT_LINE, 1, rx=7))
         out.append(t(cx + 12, 452, val, 30, NIGHT_TEXT, family=SANS, weight="bold"))
-        out.append(mono(cx + 12, 472, label, 9.5, BOLT, "bold", ls=1))
+        out.append(mono(cx + 12, 472, label, 9.5, NIGHT_BOLT, "bold", ls=1))
         out.append(sans(cx + 12, 488, sub, 9.5, NIGHT_MUTED))
 
     out.append(mono(46, 548, "github.com/vikramwish/zeus", 12, NIGHT_MUTED, ls=0.8))
@@ -371,13 +467,13 @@ def fig_system():
     # Untrusted Model Zone
     b.append(rect(36, 366, w - 72, 250, CARD_BG, RULE, 1, rx=8, extra='filter="url(#shadow-card)"'))
     b.append(rect(36, 366, w - 72, 250, "url(#hatch-model)", "none", 0, rx=8))
-    b.append(pill(52, 380, 190, 24, "UNTRUSTED MODEL ZONE", BOLT_SOFT, BOLT, BOLT, 10.2, "bold", 1.1))
+    b.append(pill(52, 380, 190, 24, "UNTRUSTED MODEL ZONE", BOLT_SOFT, BOLT, BOLT_TEXT, 10.2, "bold", 1.1))
     b.append(sans(276, 397, "Model outputs & tool calls are untrusted data, never capability approval", 11.8, GRAPHITE))
 
     # Capability Boundary Line — placed cleanly clear of x=260 and x=742 arrows
     b.append(line(36, 338, w - 36, 338, BOLT, 1.6, 'stroke-dasharray="7 5"'))
     b.append(rect(330, 325, 370, 26, CARD_BG, BOLT, 1.2, rx=13))
-    b.append(mono(515, 342, "ToolHost CAPABILITY BOUNDARY (AT DISPATCH)", 10.5, BOLT, "bold", anchor="middle", ls=0.8))
+    b.append(mono(515, 342, "ToolHost CAPABILITY BOUNDARY (AT DISPATCH)", 10.5, BOLT_TEXT, "bold", anchor="middle", ls=0.8))
 
     # Top Row Host Nodes
     ty, nh = 152, 66
@@ -398,8 +494,8 @@ def fig_system():
         b.append(mono(x + nw / 2, y + 48, sub, 10.2, GRAPHITE, anchor="middle", ls=0.1))
 
     # Annotations in Host Plane
-    b.append(mono(1097, ty - 14, "infra/cancel/timeout", 10, OCHRE, "bold", anchor="middle", ls=0.2))
-    b.append(mono(1097, ty + nh + 20, "zero reward update", 10, OCHRE, anchor="middle", ls=0.2))
+    b.append(mono(1097, ty - 14, "infra/cancel/timeout", 10, OCHRE_TEXT, "bold", anchor="middle", ls=0.2))
+    b.append(mono(1097, ty + nh + 20, "zero reward update", 10, OCHRE_TEXT, anchor="middle", ls=0.2))
     b.append(mono(1097, ty + nh + 35, "shadow judge: passive", 10, SLATE, anchor="middle", ls=0.2))
 
     # Host-privileged extensions callout placed cleanly above the snapshot route (y=238..280)
@@ -429,11 +525,11 @@ def fig_system():
     b.append(mono(742, my + 48, "≤8 KiB worker handoffs", 10.5, GRAPHITE, anchor="middle", ls=0.1))
 
     b.append(rect(910, my, 156, nh, BOLT_SOFT, BOLT, 1.4, rx=6))
-    b.append(t(988, my + 27, "repair loop", 16, BOLT, family=SANS, weight="bold", anchor="middle"))
+    b.append(t(988, my + 27, "repair loop", 16, BOLT_TEXT, family=SANS, weight="bold", anchor="middle"))
     b.append(mono(988, my + 48, "≤ max_repairs", 10.5, GRAPHITE, anchor="middle", ls=0.1))
 
     b.append(mono(471, my + nh + 26, "read · search · exact edit", 10.5, TEAL, "bold", anchor="middle", ls=0.2))
-    b.append(mono(471, my + nh + 43, "no exec · no MCP · no shell · no recurse", 10.5, BOLT, "bold", anchor="middle", ls=0.2))
+    b.append(mono(471, my + nh + 43, "no exec · no MCP · no shell · no recurse", 10.5, BOLT_TEXT, "bold", anchor="middle", ls=0.2))
 
     # Edges
     ai = 'marker-end="url(#arrow-ink)"'
@@ -457,7 +553,7 @@ def fig_system():
     b.append(line(1016, ty + nh / 2, 1042, ty + nh / 2, TEAL, 1.8, at))
     # Verifier FAIL -> Repair -> Integrator
     b.append(path(f"M802 {ty + nh}V276H988V{my - 4}", BOLT, 1.6, extra=ab))
-    b.append(mono(1000, 294, "FAIL", 10.5, BOLT, "bold"))
+    b.append(mono(1000, 294, "FAIL", 10.5, BOLT_TEXT, "bold"))
     b.append(cap_gate(988, 338))
     b.append(line(910, my + nh / 2, 834, my + nh / 2, BOLT, 1.6, ab))
 
@@ -470,7 +566,7 @@ def fig_system():
     b.append(rect(495, ly - 9, 22, 18, TEAL_SOFT, TEAL, 1.8, rx=3))
     b.append(sans(526, ly + 4, "External trust anchor (outside candidate)", 12, TEAL))
     b.append(line(810, ly, 844, ly, BOLT, 1.5, ab))
-    b.append(sans(854, ly + 4, "Bounded repair path (≤ max_repairs)", 12, BOLT))
+    b.append(sans(854, ly + 4, "Bounded repair path (≤ max_repairs)", 12, BOLT_TEXT))
 
     return journal_plate(
         1, "System Architecture & Dual Capability Boundary", w, h, "\n".join(b),
@@ -523,7 +619,7 @@ def fig_scheduler():
 
         if is_batch:
             b.append(pill(w - 356, y0 + 16, 148, 26, f"MAKESPAN: {makespan} u", PANEL, RULE, GRAPHITE, 11))
-            b.append(pill(w - 196, y0 + 16, 142, 26, f"IDLE: {idle} slot-u", OCHRE_SOFT, OCHRE, OCHRE, 11))
+            b.append(pill(w - 196, y0 + 16, 142, 26, f"IDLE: {idle} slot-u", OCHRE_SOFT, OCHRE, OCHRE_TEXT, 11))
         else:
             b.append(pill(w - 384, y0 + 16, 176, 26, f"MAKESPAN: {makespan} u (-29%)", TEAL_SOFT, TEAL, TEAL, 11))
             b.append(pill(w - 196, y0 + 16, 142, 26, f"IDLE: {idle} slot-u", TEAL_SOFT, TEAL, TEAL, 11))
@@ -555,13 +651,13 @@ def fig_scheduler():
                 if clock < makespan:
                     bx = x0 + clock * unit
                     b.append(line(bx, top - 8, bx, top + 3 * (rh + gap) - 2, BOLT, 1.6, 'stroke-dasharray="4 3"'))
-                    b.append(mono(bx, top - 12, "barrier", 10, BOLT, "bold", anchor="middle"))
+                    b.append(mono(bx, top - 12, "barrier", 10, BOLT_TEXT, "bold", anchor="middle"))
 
         axis_y = top + 3 * (rh + gap) + 6
         b.append(line(x0, axis_y, x0 + 18 * unit, axis_y, RULE, 1))
         for u in range(0, 19, 2):
             b.append(line(x0 + u * unit, axis_y, x0 + u * unit, axis_y + 5, RULE, 1))
-            b.append(mono(x0 + u * unit, axis_y + 18, str(u), 10.5, MUTED, anchor="middle"))
+            b.append(mono(x0 + u * unit, axis_y + 18, str(u), 10.5, MUTED_TEXT, anchor="middle"))
 
     b.append(rect(36, 548, w - 72, 56, CARD_BG, RULE, 1, rx=8))
     b.append(rect(52, 568, 20, 14, "url(#hatch-amber)", OCHRE, 0.8, rx=2))
@@ -633,24 +729,24 @@ def fig_ownership():
     b.append(rect(rx_col, 114, rw, 220, CARD_BG, RULE, 1, rx=8, extra='filter="url(#shadow-card)"'))
 
     tree = [
-        (0, "candidate/", None, None, None),
-        (1, "src/", None, None, None),
-        (2, "lexer.rs", "WORKER 01", SLATE_SOFT, SLATE),
-        (2, "parser.rs", "WORKER 02", BOLT_SOFT, BOLT),
-        (2, "main.rs", "READ-ONLY", PANEL, GRAPHITE),
-        (2, "config.env", "SECRET WITHHELD", OCHRE_SOFT, OCHRE),
-        (1, "tests/", None, None, None),
-        (2, "parser.rs", "WORKER 03", TEAL_SOFT, TEAL),
+        (0, "candidate/", None, None, None, None),
+        (1, "src/", None, None, None, None),
+        (2, "lexer.rs", "WORKER 01", SLATE_SOFT, SLATE, SLATE),
+        (2, "parser.rs", "WORKER 02", BOLT_SOFT, BOLT, BOLT_TEXT),
+        (2, "main.rs", "READ-ONLY", PANEL, GRAPHITE, GRAPHITE),
+        (2, "config.env", "SECRET WITHHELD", OCHRE_SOFT, OCHRE, OCHRE_TEXT),
+        (1, "tests/", None, None, None, None),
+        (2, "parser.rs", "WORKER 03", TEAL_SOFT, TEAL, TEAL),
     ]
-    for i, (depth, name, badge, bg, fg) in enumerate(tree):
+    for i, (depth, name, badge, bg, stroke_c, fg) in enumerate(tree):
         y = 140 + i * 24
         x = rx_col + 22 + depth * 20
         if depth:
             b.append(path(f"M{x - 13} {y - 16}V{y - 4}H{x - 3}", RULE, 1))
-        b.append(mono(x, y, name, 13, INK if not name.endswith("/") else MUTED, "bold" if not name.endswith("/") else "normal"))
+        b.append(mono(x, y, name, 13, INK if not name.endswith("/") else MUTED_TEXT, "bold" if not name.endswith("/") else "normal"))
         if badge:
             bx = rx_col + 222
-            b.append(pill(bx, y - 14, 138, 19, badge, bg, fg, fg, 9.8, "bold", 0.6))
+            b.append(pill(bx, y - 14, 138, 19, badge, bg, stroke_c, fg, 9.8, "bold", 0.6))
 
     b.append(rect(rx_col + rw - 172, 134, 152, 128, TEAL_SOFT, TEAL, 1.6, rx=6))
     b.append(rect(rx_col + rw - 176, 130, 160, 136, "none", TEAL, 0.7, rx=8))
@@ -658,7 +754,7 @@ def fig_ownership():
     b.append(mono(rx_col + rw - 96, 186, "outside candidate", 10.5, GRAPHITE, anchor="middle"))
     b.append(mono(rx_col + rw - 96, 203, "and state dir;", 10.5, GRAPHITE, anchor="middle"))
     b.append(mono(rx_col + rw - 96, 220, "never writable", 10.5, TEAL, "bold", anchor="middle"))
-    b.append(mono(rx_col + rw - 96, 244, "Seatbelt / bwrap", 10, MUTED, anchor="middle"))
+    b.append(mono(rx_col + rw - 96, 244, "Seatbelt / bwrap", 10, MUTED_TEXT, anchor="middle"))
 
     b.append(t(rx_col, 368, "(d) Fail-Closed Claims (Abort Before Any Worker Starts)", 17.5, INK, family=SANS, weight="bold"))
     b.append(rect(rx_col, 380, rw, 232, CARD_BG, RULE, 1, rx=8, extra='filter="url(#shadow-card)"'))
@@ -677,7 +773,7 @@ def fig_ownership():
         b.append(path(f"M{rx_col + 18.5} {y - 7.5}l7 7M{rx_col + 25.5} {y - 7.5}l-7 7", "#FFFFFF", 1.8))
         b.append(mono(rx_col + 40, y, claim, 12.2, INK, "bold"))
         b.append(sans(rx_col + 178, y, reason, 11.5, GRAPHITE))
-        b.append(pill(rx_col + rw - 108, y - 14, 92, 18, badge, BOLT_SOFT, BOLT, BOLT, 9, "bold", 0.5))
+        b.append(pill(rx_col + rw - 108, y - 14, 92, 18, badge, BOLT_SOFT, BOLT, BOLT_TEXT, 9, "bold", 0.5))
 
     return journal_plate(
         3, "Exact-File Write Scope Isolation & Bounded Planner Handoffs", w, h, "\n".join(b),
@@ -710,7 +806,7 @@ def fig_routing(trials, policies):
         b.append(sans(c1 + 28, y + 46, desc, 11.5, GRAPHITE))
 
     b.append(rect(c1 + 16, 368, cw - 32, 118, "#F9F7F2", RULE, 1, rx=6))
-    b.append(mono(c1 + 28, 390, "UPPER CONFIDENCE BOUND (src/policy.rs)", 10, MUTED, "bold", ls=0.8))
+    b.append(mono(c1 + 28, 390, "UPPER CONFIDENCE BOUND (src/policy.rs)", 10, MUTED_TEXT, "bold", ls=0.8))
     b.append(
         f'<text x="{c1 + 28}" y="432" font-family="{SERIF}" font-size="22" fill="{INK}" font-style="italic">'
         f'score(a) = s<tspan font-size="14" dy="5">a</tspan><tspan dy="-5">/n</tspan>'
@@ -729,18 +825,18 @@ def fig_routing(trials, policies):
     b.append(rect(c2, 114, cw, 490, CARD_BG, RULE, 1, rx=8, extra='filter="url(#shadow-card)"'))
 
     gate_rows = [
-        ("Verified Pass", "+1 trial, +1 success", TEAL, TEAL_SOFT),
-        ("Verified Fail", "+1 trial, +0 success", INK, PANEL),
-        ("Infra / Timeout / Cancel", "ZERO policy update", OCHRE, OCHRE_SOFT),
+        ("Verified Pass", "+1 trial, +1 success", TEAL, TEAL, TEAL_SOFT),
+        ("Verified Fail", "+1 trial, +0 success", INK, INK, PANEL),
+        ("Infra / Timeout / Cancel", "ZERO policy update", OCHRE, OCHRE_TEXT, OCHRE_SOFT),
     ]
-    for i, (lab, eff, col, bg) in enumerate(gate_rows):
+    for i, (lab, eff, col, text_col, bg) in enumerate(gate_rows):
         y = 136 + i * 48
         b.append(rect(c2 + 16, y, cw - 32, 38, bg, col, 1, rx=6))
         b.append(circle(c2 + 34, y + 19, 6, col))
         b.append(sans(c2 + 48, y + 23, lab, 12.5, INK, "bold"))
-        b.append(mono(c2 + cw - 28, y + 23, eff, 10.5, col, "bold", anchor="end"))
+        b.append(mono(c2 + cw - 28, y + 23, eff, 10.5, text_col, "bold", anchor="end"))
 
-    b.append(mono(c2 + 18, 304, "14 REAL TRIALS (research/data/field_runs.json)", 9.5, MUTED, "bold", ls=0.4))
+    b.append(mono(c2 + 18, 304, "14 REAL TRIALS (research/data/field_runs.json)", 9.5, MUTED_TEXT, "bold", ls=0.4))
 
     verified = sum(1 for r in trials if r["status"] == "verified")
     rewarded = sum(1 for r in trials if r["reward_recorded"])
@@ -764,7 +860,7 @@ def fig_routing(trials, policies):
 
     b.append(rect(c2 + 16, 466, cw - 32, 122, PANEL, RULE, 1, rx=6))
     b.append(mono(c2 + 28, 488, f"Outer ring = reward recorded ({rewarded}/{verified} verified)", 10.5, INK, "bold", ls=0.2))
-    b.append(mono(c2 + 28, 509, f"Error isolation: {infra_rewarded}/{len(infra)} errors touched UCB", 10.5, OCHRE, "bold", ls=0.2))
+    b.append(mono(c2 + 28, 509, f"Error isolation: {infra_rewarded}/{len(infra)} errors touched UCB", 10.5, OCHRE_TEXT, "bold", ls=0.2))
     b.append(mono(c2 + 28, 532, "○ Direct implementer   □ Parallel workers", 10.5, GRAPHITE, ls=0.2))
     b.append(sans(c2 + 28, 558, "Guarantees network/LLM/sandbox failures never", 11.5, GRAPHITE))
     b.append(sans(c2 + 28, 574, "bias strategy selection toward the surviving arm.", 11.5, GRAPHITE))
@@ -778,7 +874,7 @@ def fig_routing(trials, policies):
         for context, arms in contexts.items():
             nxt, why = choose(arms["direct"], arms["parallel"])
             b.append(rect(c3 + 16, py, cw - 32, 148, PANEL, RULE, 1, rx=7))
-            b.append(mono(c3 + 28, py + 23, campaign.upper(), 11.5, BOLT, "bold", ls=0.8))
+            b.append(mono(c3 + 28, py + 23, campaign.upper(), 11.5, BOLT_TEXT, "bold", ls=0.8))
             nxt_col = TEAL if nxt == "direct" else SLATE
             b.append(pill(c3 + cw - 144, py + 9, 116, 20, f"NEXT: {nxt.upper()}", CARD_BG, nxt_col, nxt_col, 9.5, "bold", 0.3))
             b.append(mono(c3 + 28, py + 43, f"ctx: {context}", 9.2, GRAPHITE, ls=0))
@@ -833,7 +929,7 @@ def fig_trials(trials):
     lx = 212
     for sha, label, _, _, _ in COMMITS:
         b.append(rect(lx, 97, 64, 21, BOLT_SOFT, BOLT, 1, rx=4))
-        b.append(mono(lx + 32, 111, sha, 10.5, BOLT, "bold", anchor="middle", ls=0.3))
+        b.append(mono(lx + 32, 111, sha, 10.5, BOLT_TEXT, "bold", anchor="middle", ls=0.3))
         b.append(sans(lx + 72, 112, label, 12, INK, "500"))
         lx += 208
 
@@ -841,7 +937,7 @@ def fig_trials(trials):
     for v in range(0, ymax + 1, 250):
         y = py1 - (py1 - py0) * v / ymax
         b.append(line(px0 - 10, y, px1 + 14, y, HAIR if v else RULE, 1))
-        b.append(mono(px0 - 18, y + 4, f"{v}s", 10.5, MUTED, anchor="end", ls=0))
+        b.append(mono(px0 - 18, y + 4, f"{v}s", 10.5, MUTED_TEXT, anchor="end", ls=0))
     b.append(mono(56, py0 - 20, "APPROX. WALL TIME", 10, GRAPHITE, "bold", ls=0.8))
 
     # Commit vertical markers with staggered badges (zero collisions!)
@@ -856,7 +952,7 @@ def fig_trials(trials):
         if dx != 0:
             b.append(path(f"M{bx} {tag_y + 18}L{cx} {tag_y + 24}", BOLT, 1.1))
         b.append(rect(bx - 30, tag_y, 60, 18, BOLT_SOFT, BOLT, 1, rx=4))
-        b.append(mono(bx, tag_y + 13, sha, 9.5, BOLT, "bold", anchor="middle", ls=0.2))
+        b.append(mono(bx, tag_y + 13, sha, 9.5, BOLT_TEXT, "bold", anchor="middle", ls=0.2))
 
     # Lollipops
     for i, r in enumerate(trials):
@@ -864,6 +960,7 @@ def fig_trials(trials):
         v = r["approx_wall_seconds"]
         st = r["status"]
         color = TEAL if st == "verified" else (OCHRE if st != "incomplete" else GRAPHITE)
+        text_color = TEAL if st == "verified" else (OCHRE_TEXT if st != "incomplete" else GRAPHITE)
         y = py1 - (py1 - py0) * min(v, ymax) / ymax
         b.append(line(x, py1, x, y, color, 2.2))
         fill_c = color if st != "incomplete" else CARD_BG
@@ -874,9 +971,9 @@ def fig_trials(trials):
         lab = f"{r['verifier_checks']} ok" if st == "verified" else ("killed" if st == "incomplete" else CLASS_CODE.get(r["failure_class"], "?"))
         # Place T12's "82 ok" cleanly to the right of the adjacent 3f7e00a dashed commit marker
         if r["trial"] == "T12":
-            b.append(mono(x + 12, y - 10, lab, 10, color, "bold", anchor="start", ls=0.1))
+            b.append(mono(x + 12, y - 10, lab, 10, text_color, "bold", anchor="start", ls=0.1))
         else:
-            b.append(mono(x, y - 14, lab, 10, color, "bold", anchor="middle", ls=0.1))
+            b.append(mono(x, y - 14, lab, 10, text_color, "bold", anchor="middle", ls=0.1))
         b.append(mono(x, py1 + 20, r["trial"], 11, INK, "bold", anchor="middle", ls=0))
 
     # Campaign brackets
@@ -910,22 +1007,22 @@ def fig_trials(trials):
     rx = 910
     b.append(line(890, 102, 890, 604, RULE, 1))
     b.append(sans(rx, 120, "Trial Outcome Tally", 16.5, INK, "bold"))
-    b.append(mono(rx, 138, "14 RUNS · QWEN 3.5-9B", 10.5, MUTED, "bold", ls=0.8))
+    b.append(mono(rx, 138, "14 RUNS · QWEN 3.5-9B", 10.5, MUTED_TEXT, "bold", ls=0.8))
 
     tallies = [
-        ("Verified Pass", sum(r["status"] == "verified" for r in trials), TEAL, TEAL_SOFT),
-        ("Transport / Timeout", sum(r["failure_class"] == "transport" for r in trials), OCHRE, OCHRE_SOFT),
-        ("Planner JSON Format", sum(r["failure_class"] == "planner-format" for r in trials), OCHRE, OCHRE_SOFT),
-        ("Unknown Tool Call", sum(r["failure_class"] == "capability-request" for r in trials), OCHRE, OCHRE_SOFT),
-        ("Path Contract Rule", sum(r["failure_class"] == "path-contract" for r in trials), OCHRE, OCHRE_SOFT),
-        ("Interrupted / Killed", sum(r["status"] == "incomplete" for r in trials), GRAPHITE, PANEL),
+        ("Verified Pass", sum(r["status"] == "verified" for r in trials), TEAL, TEAL, TEAL_SOFT),
+        ("Transport / Timeout", sum(r["failure_class"] == "transport" for r in trials), OCHRE, OCHRE_TEXT, OCHRE_SOFT),
+        ("Planner JSON Format", sum(r["failure_class"] == "planner-format" for r in trials), OCHRE, OCHRE_TEXT, OCHRE_SOFT),
+        ("Unknown Tool Call", sum(r["failure_class"] == "capability-request" for r in trials), OCHRE, OCHRE_TEXT, OCHRE_SOFT),
+        ("Path Contract Rule", sum(r["failure_class"] == "path-contract" for r in trials), OCHRE, OCHRE_TEXT, OCHRE_SOFT),
+        ("Interrupted / Killed", sum(r["status"] == "incomplete" for r in trials), GRAPHITE, GRAPHITE, PANEL),
     ]
-    for i, (name, cnt, col, bg) in enumerate(tallies):
+    for i, (name, cnt, col, text_col, bg) in enumerate(tallies):
         y = 166 + i * 48
         b.append(sans(rx, y + 15, name, 13, INK, "500"))
         for k in range(cnt):
             b.append(rect(rx + k * 17, y + 23, 12, 12, col, "none", 0, rx=2))
-        b.append(pill(1108, y + 2, 36, 22, str(cnt), bg, col, col, 11.5, "bold", 0))
+        b.append(pill(1108, y + 2, 36, 22, str(cnt), bg, col, text_col, 11.5, "bold", 0))
 
     b.append(line(rx, 464, 1144, 464, HAIR, 1))
     b.append(mono(rx, 488, "TRN transport   PLN planner", 10.5, GRAPHITE))
@@ -953,7 +1050,7 @@ def fig_tests():
     b = []
 
     b.append(rect(36, 86, w - 72, h - 144, CARD_BG, RULE, 1, rx=8, extra='filter="url(#shadow-card)"'))
-    b.append(mono(56, 116, "HERMETIC VERIFICATION SUITE", 11, BOLT, "bold", ls=1.4))
+    b.append(mono(56, 116, "HERMETIC VERIFICATION SUITE", 11, BOLT_TEXT, "bold", ls=1.4))
     b.append(t(56, 150, f"{total} Deterministic Rust Tests", 28, INK, family=SANS, weight="bold"))
     b.append(sans(490, 148, f"across {files} suites  ·  {ignored} opt-in ignored", 14, GRAPHITE))
     b.append(pill(w - 220, 120, 162, 26, "NO LIVE LLM REQUIRED", TEAL_SOFT, TEAL, TEAL, 10, "bold", 0.6))
@@ -986,11 +1083,11 @@ def fig_tests():
             b.append(mono(fx, y + 19, ", ".join(lines[0]), 9.8, GRAPHITE, ls=0))
         elif len(lines) == 2:
             b.append(mono(fx, y + 10, ", ".join(lines[0]) + ",", 9.8, GRAPHITE, ls=0))
-            b.append(mono(fx, y + 25, ", ".join(lines[1]), 9.8, MUTED, ls=0))
+            b.append(mono(fx, y + 25, ", ".join(lines[1]), 9.8, MUTED_TEXT, ls=0))
         else:
             for li, grp in enumerate(lines[:3]):
                 suf = "," if li < len(lines) - 1 else ""
-                b.append(mono(fx, y + 5 + li * 13.5, ", ".join(grp) + suf, 9.5, GRAPHITE if li == 0 else MUTED, ls=0))
+                b.append(mono(fx, y + 5 + li * 13.5, ", ".join(grp) + suf, 9.5, GRAPHITE if li == 0 else MUTED_TEXT, ls=0))
 
     return journal_plate(
         6, "Deterministic Test Corpus by Subsystem", w, h, "\n".join(b),
@@ -1024,7 +1121,7 @@ def fig_judge_handoffs():
         b.append(sans(62, y + 23, name, 12.2, INK, "bold"))
         b.append(mono(222, y + 23, cond, 10, GRAPHITE, ls=0))
         b.append(line(446, y + 18, 468, y + 18, BOLT, 1.2, 'marker-end="url(#arrow-bolt)"'))
-        b.append(pill(474, y + 7, 126, 22, reason, BOLT_SOFT, BOLT, BOLT, 9, "bold", 0.1))
+        b.append(pill(474, y + 7, 126, 22, reason, BOLT_SOFT, BOLT, BOLT_TEXT, 9, "bold", 0.1))
         if i < len(gates) - 1:
             b.append(line(248, y + 36, 248, y + 48, TEAL, 1.5))
 
@@ -1044,19 +1141,20 @@ def fig_judge_handoffs():
     for i in range(6):
         is_prot = i >= 2
         col = TEAL if is_prot else OCHRE
+        text_col = TEAL if is_prot else OCHRE_TEXT
         bg = TEAL_SOFT if is_prot else OCHRE_SOFT
         bw_ = 74
         b.append(rect(bx + i * 82, 182, bw_, 64, bg, col, 1.3, rx=5))
-        b.append(mono(bx + i * 82 + bw_ / 2, 206, f"Result {i + 1}", 10, col, "bold", anchor="middle"))
-        b.append(mono(bx + i * 82 + bw_ / 2, 226, "KEPT" if is_prot else "ELIDED", 10, col, "bold", anchor="middle"))
+        b.append(mono(bx + i * 82 + bw_ / 2, 206, f"Result {i + 1}", 10, text_col, "bold", anchor="middle"))
+        b.append(mono(bx + i * 82 + bw_ / 2, 226, "KEPT" if is_prot else "ELIDED", 10, text_col, "bold", anchor="middle"))
     b.append(line(bx, 258, bx + 156, 258, OCHRE, 1.5))
-    b.append(mono(bx + 78, 275, "{\"elided\":true} placeholder", 10, OCHRE, "bold", anchor="middle"))
+    b.append(mono(bx + 78, 275, "{\"elided\":true} placeholder", 10, OCHRE_TEXT, "bold", anchor="middle"))
     b.append(line(bx + 164, 258, bx + 484, 258, TEAL, 1.5))
     b.append(mono(bx + 324, 275, "PROTECT_LAST_TOOL_RESULTS = 4 (intact)", 10, TEAL, "bold", anchor="middle"))
     b.append(sans(bx, 312, "Replaces summarization LLMs: model can re-read any elided file; audit event emitted.", 11.5, GRAPHITE))
 
     b.append(rect(rx_col, 364, rw, 230, CARD_BG, RULE, 1, rx=8, extra='filter="url(#shadow-card)"'))
-    b.append(mono(rx_col + 20, 390, "2. WORKER HANDOFF PROJECTION (src/output.rs)", 11.5, BOLT, "bold", ls=0.8))
+    b.append(mono(rx_col + 20, 390, "2. WORKER HANDOFF PROJECTION (src/output.rs)", 11.5, BOLT_TEXT, "bold", ls=0.8))
     b.append(sans(rx_col + 20, 412, "Full worker outputs always persist to events.jsonl; integrator sees ≤ 8192 B/worker:", 12, GRAPHITE))
 
     by = 434
@@ -1065,7 +1163,7 @@ def fig_judge_handoffs():
     b.append(mono(bx + 130, by + 37, "Opening findings & scope", 10, GRAPHITE, anchor="middle"))
 
     b.append(rect(bx + 266, by, 108, 48, BOLT_SOFT, BOLT, 1.4, rx=5))
-    b.append(mono(bx + 320, by + 21, "OMITTED", 10.5, BOLT, "bold", anchor="middle"))
+    b.append(mono(bx + 320, by + 21, "OMITTED", 10.5, BOLT_TEXT, "bold", anchor="middle"))
     b.append(mono(bx + 320, by + 37, "byte count", 9.5, GRAPHITE, anchor="middle"))
 
     b.append(rect(bx + 380, by, 104, 48, TEAL_SOFT, TEAL, 1.4, rx=5))
@@ -1101,6 +1199,12 @@ def build():
 
 def main(argv):
     outputs = build()
+    contrast_failures = validate_text_contrast(outputs)
+    if contrast_failures:
+        print("WCAG 2.2 SC 1.4.3 contrast guard failed:", file=sys.stderr)
+        for failure in contrast_failures:
+            print(f"  - {failure}", file=sys.stderr)
+        return 1
     if "--check" in argv:
         stale = [
             name for name, svg in outputs.items()
@@ -1109,7 +1213,7 @@ def main(argv):
         if stale:
             print("stale figures (run python3 research/scripts/build_figures.py): " + ", ".join(stale))
             return 1
-        print(f"{len(outputs)} figures up to date")
+        print(f"{len(outputs)} figures up to date (WCAG 2.2 AA contrast verified)")
         return 0
     OUT.mkdir(parents=True, exist_ok=True)
     for name, svg in outputs.items():
